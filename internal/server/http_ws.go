@@ -1,0 +1,317 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/protocol"
+	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/sim"
+	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/ws"
+)
+
+type roomSession struct {
+	engine      *sim.RoomEngine
+	mu          sync.Mutex
+	conns       map[string]*ws.Conn
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	lastActive  time.Time
+	settledOnce sync.Once
+}
+
+func (rs *roomSession) closeStop() {
+	rs.stopOnce.Do(func() { close(rs.stopCh) })
+}
+
+// BattleServer hosts internal room creation + WebSocket real-time battles + signed settlement callback.
+type BattleServer struct {
+	secret     string
+	httpClient *http.Client
+
+	mu    sync.RWMutex
+	rooms map[string]*roomSession
+}
+
+func NewBattleServer(secret string) *BattleServer {
+	s := &BattleServer{
+		secret: secret,
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+		},
+		rooms: make(map[string]*roomSession),
+	}
+	go s.gcLoop()
+	return s
+}
+
+func (s *BattleServer) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/internal/rooms/create", s.handleCreateRoom)
+	mux.HandleFunc("/ws", s.handleWS)
+	return withCORS(mux)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-LH-Signature")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *BattleServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	s.mu.RLock()
+	activeRooms := len(s.rooms)
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, struct {
+		OK          bool   `json:"ok"`
+		Service     string `json:"service"`
+		ActiveRooms int    `json:"active_rooms"`
+	}{OK: true, Service: "lh-battle", ActiveRooms: activeRooms})
+}
+
+func (s *BattleServer) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, protocol.CreateRoomResp{OK: false, Message: "method not allowed"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.CreateRoomResp{OK: false, Message: "read body failed"})
+		return
+	}
+	if !protocol.VerifyBytes(s.secret, body, r.Header.Get("X-LH-Signature")) {
+		writeJSON(w, http.StatusUnauthorized, protocol.CreateRoomResp{OK: false, Message: "invalid signature"})
+		return
+	}
+	var req protocol.CreateRoomReq
+	if err := json.Unmarshal(body, &req); err != nil || req.RoomID == "" || len(req.Players) == 0 {
+		writeJSON(w, http.StatusBadRequest, protocol.CreateRoomResp{OK: false, Message: "invalid create room request"})
+		return
+	}
+
+	s.mu.Lock()
+	if existing, ok := s.rooms[req.RoomID]; ok {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, protocol.CreateRoomResp{
+			OK:      true,
+			RoomID:  existing.engine.RoomID,
+			Mode:    existing.engine.Mode,
+			MapID:   existing.engine.MapID,
+			Affix:   existing.engine.Affix,
+			WSPath:  "/ws",
+			Message: "room already active",
+		})
+		return
+	}
+	eng := sim.NewRoomEngine(req)
+	rs := &roomSession{
+		engine:     eng,
+		conns:      make(map[string]*ws.Conn),
+		stopCh:     make(chan struct{}),
+		lastActive: time.Now(),
+	}
+	s.rooms[req.RoomID] = rs
+	s.mu.Unlock()
+
+	go s.runRoomLoop(rs)
+
+	writeJSON(w, http.StatusOK, protocol.CreateRoomResp{
+		OK:      true,
+		RoomID:  eng.RoomID,
+		Mode:    eng.Mode,
+		MapID:   eng.MapID,
+		Affix:   eng.Affix,
+		WSPath:  "/ws",
+		Message: "room created",
+	})
+}
+
+func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("ticket")
+	claims, err := protocol.VerifyTicket(s.secret, token, time.Now())
+	if err != nil {
+		http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	roomID := r.URL.Query().Get("room_id")
+	if roomID != "" && roomID != claims.RoomID {
+		http.Error(w, "room mismatch", http.StatusForbidden)
+		return
+	}
+
+	s.mu.RLock()
+	rs, ok := s.rooms[claims.RoomID]
+	s.mu.RUnlock()
+	if !ok {
+		http.Error(w, "room not found", http.StatusNotFound)
+		return
+	}
+	if !rs.engine.SetConnected(claims.UserID, true) {
+		http.Error(w, "player not in room", http.StatusForbidden)
+		return
+	}
+
+	conn, err := ws.Upgrade(w, r)
+	if err != nil {
+		rs.engine.SetConnected(claims.UserID, false)
+		return
+	}
+
+	// Support clean reconnect by closing previous socket for same user if present.
+	rs.mu.Lock()
+	if prev, exists := rs.conns[claims.UserID]; exists && prev != nil {
+		_ = prev.Close()
+	}
+	rs.conns[claims.UserID] = conn
+	rs.lastActive = time.Now()
+	rs.mu.Unlock()
+
+	// Send immediate snapshot on join/reconnect.
+	if raw, err := json.Marshal(rs.engine.Snapshot("snapshot")); err == nil {
+		_ = conn.WriteText(raw)
+	}
+
+	defer func() {
+		rs.mu.Lock()
+		if rs.conns[claims.UserID] == conn {
+			delete(rs.conns, claims.UserID)
+			rs.engine.SetConnected(claims.UserID, false)
+		}
+		rs.mu.Unlock()
+		_ = conn.Close()
+	}()
+
+	for {
+		msg, err := conn.ReadText(64 * 1024)
+		if err != nil {
+			return
+		}
+		var cmd protocol.ClientCommand
+		if err := json.Unmarshal(msg, &cmd); err != nil {
+			continue
+		}
+		rs.mu.Lock()
+		rs.lastActive = time.Now()
+		rs.mu.Unlock()
+		if cmd.Cmd == "ping" {
+			if raw, err := json.Marshal(rs.engine.Snapshot("pong")); err == nil {
+				_ = conn.WriteText(raw)
+			}
+			continue
+		}
+		rs.engine.ApplyCommand(claims.UserID, cmd)
+	}
+}
+
+func (s *BattleServer) runRoomLoop(rs *roomSession) {
+	ticker := time.NewTicker(time.Second / sim.TickRateHz)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-rs.stopCh:
+			return
+		case <-ticker.C:
+			finished := rs.engine.Step()
+			if finished {
+				s.broadcast(rs, "match_over")
+				s.sendSettlementAsync(rs)
+				return
+			}
+			// Broadcast at 10Hz (every 2 ticks) to keep WebGL/MiniGame bandwidth lean while simulating at 20Hz.
+			if rs.engine.Tick%2 == 0 {
+				s.broadcast(rs, "snapshot")
+			}
+		}
+	}
+}
+
+func (s *BattleServer) broadcast(rs *roomSession, msgType string) {
+	raw, err := json.Marshal(rs.engine.Snapshot(msgType))
+	if err != nil {
+		return
+	}
+	rs.mu.Lock()
+	conns := make([]*ws.Conn, 0, len(rs.conns))
+	for _, c := range rs.conns {
+		conns = append(conns, c)
+	}
+	rs.mu.Unlock()
+	for _, c := range conns {
+		_ = c.WriteText(raw)
+	}
+}
+
+func (s *BattleServer) sendSettlementAsync(rs *roomSession) {
+	rs.settledOnce.Do(func() {
+		payload, ok := rs.engine.BuildSettlementOnce()
+		if !ok || rs.engine.SettlementURL == "" {
+			return
+		}
+		go func() {
+			body, err := json.Marshal(payload)
+			if err != nil {
+				return
+			}
+			sig := protocol.SignBytes(s.secret, body)
+			backoffs := []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond}
+			for attempt, wait := range backoffs {
+				if wait > 0 {
+					time.Sleep(wait)
+				}
+				req, err := http.NewRequest(http.MethodPost, rs.engine.SettlementURL, bytes.NewReader(body))
+				if err != nil {
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-LH-Signature", sig)
+				resp, err := s.httpClient.Do(req)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						return
+					}
+				}
+				log.Printf("[lh-battle] settlement attempt %d/%d failed for room %s", attempt+1, len(backoffs), payload.RoomID)
+			}
+		}()
+	})
+}
+
+func (s *BattleServer) gcLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		now := time.Now()
+		s.mu.Lock()
+		for id, rs := range s.rooms {
+			rs.mu.Lock()
+			idle := len(rs.conns) == 0 && now.Sub(rs.lastActive) > 5*time.Minute
+			rs.mu.Unlock()
+			if idle {
+				rs.closeStop()
+				delete(s.rooms, id)
+			}
+		}
+		s.mu.Unlock()
+	}
+}
