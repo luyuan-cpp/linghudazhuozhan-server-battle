@@ -135,3 +135,20 @@ func TestBubbleKickAndBoxPushAndTriggerElements(t *testing.T) {
 		t.Fatalf("expected box pushed from (2,1) to (3,1)")
 	}
 }
+
+func TestResignTransitionsToFinishedAndSignalsStep(t *testing.T) {
+	eng := NewRoomEngine(protocol.CreateRoomReq{
+		RoomID: "r_resign",
+		Mode:   "classic_pvp",
+		Players: []protocol.CreateRoomPlayer{
+			{UserID: "u1", HeroID: "guan_yu", TeamID: 1},
+		},
+	})
+	eng.ApplyCommand("u1", protocol.ClientCommand{Cmd: "resign", Seq: 1})
+	if !eng.Step() {
+		t.Fatalf("Step() must return true after resign finishes the match so settlement fires")
+	}
+	if _, ok := eng.BuildSettlementOnce(); !ok {
+		t.Fatalf("BuildSettlementOnce must succeed after resign")
+	}
+}

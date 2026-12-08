@@ -711,12 +711,12 @@ func inBounds(x, y int) bool {
 	return x >= 0 && x < GridW && y >= 0 && y < GridH
 }
 
-// Step advances the simulation by TickDt (50ms) and returns whether the match just finished.
+// Step advances the simulation by TickDt (50ms) and returns whether the match is finished.
 func (e *RoomEngine) Step() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.Phase != "running" {
-		return false
+		return e.Phase == "finished"
 	}
 	e.Tick++
 	e.ElapsedSec += TickDt
