@@ -152,3 +152,121 @@ func TestResignTransitionsToFinishedAndSignalsStep(t *testing.T) {
 		t.Fatalf("BuildSettlementOnce must succeed after resign")
 	}
 }
+
+func TestDualAffixZeroP2WMountVisualBondRescueAndCoopReviveGuard(t *testing.T) {
+	// 1) Dual symmetric affix + full cosmetics on u1 vs bare free u2: stats MUST be identical.
+	eng := NewRoomEngine(protocol.CreateRoomReq{
+		RoomID:           "r_fair_ext",
+		Mode:             "classic_pvp",
+		Affix:            "speed_festival",
+		SecondaryAffix:   "chain_fire",
+		GoldenDuelActive: true,
+		PublicDuelTitle:  "华山论泡",
+		Players: []protocol.CreateRoomPlayer{
+			{
+				UserID:         "u1",
+				HeroID:         "guan_yu",
+				BubbleSkinID:   "1445",
+				CompanionID:    "companion_jade_panda",
+				CompanionStage: 2,
+				MountSkinID:    "mount_golden_pumpkin_cart",
+				DyeID:          "dye_vermilion_gold",
+				SwornPartnerID: "u3",
+				TeamID:         1,
+			},
+			{UserID: "u2", HeroID: "zhao_yun", TeamID: 2},
+		},
+	})
+	snap := eng.Snapshot("snapshot")
+	if snap.SecondaryAffix != "chain_fire" || !snap.GoldenDuelActive || snap.PublicDuelTitle != "华山论泡" {
+		t.Fatalf("dual affix / golden duel metadata missing: %+v", snap)
+	}
+	if snap.Players[0].Speed != snap.Players[1].Speed || snap.Players[0].Power != snap.Players[1].Power || snap.Players[0].Needles != snap.Players[1].Needles {
+		t.Fatalf("0-P2W violation under dual affix + full cosmetics: %+v vs %+v", snap.Players[0], snap.Players[1])
+	}
+
+	// Speed pickup activates MountVisualActive for u1 while granting identical speed to u2.
+	eng.mu.Lock()
+	eng.pickups = append(eng.pickups,
+		&pickupState{ID: 901, GridX: 1, GridY: 1, Kind: "speed"},
+		&pickupState{ID: 902, GridX: GridW - 2, GridY: GridH - 2, Kind: "speed"},
+	)
+	eng.mu.Unlock()
+	eng.Step()
+	snapAfterPickup := eng.Snapshot("snapshot")
+	if !snapAfterPickup.Players[0].MountVisualActive || snapAfterPickup.Players[1].MountVisualActive {
+		t.Fatalf("expected MountVisualActive only for cosmetic owner u1, got p0=%v p1=%v",
+			snapAfterPickup.Players[0].MountVisualActive, snapAfterPickup.Players[1].MountVisualActive)
+	}
+	if snapAfterPickup.Players[0].Speed != snapAfterPickup.Players[1].Speed {
+		t.Fatalf("mount skin must grant 0 extra speed: p0=%v p1=%v", snapAfterPickup.Players[0].Speed, snapAfterPickup.Players[1].Speed)
+	}
+
+	// coop_revive MUST be ignored in PVP!
+	eng.mu.Lock()
+	eng.byUser["u1"].State = "dead"
+	eng.mu.Unlock()
+	eng.ApplyCommand("u1", protocol.ClientCommand{Cmd: "coop_revive", Seq: 5})
+	if eng.byUser["u1"].State != "dead" {
+		t.Fatalf("coop_revive MUST NOT revive players in PVP mode")
+	}
+
+	// 2) Co-op chapter 2 + sworn bond rescue + single-use coop_revive + firework cap (5)
+	coop := NewRoomEngine(protocol.CreateRoomReq{
+		RoomID:            "r_coop_ch2",
+		Mode:              "coop_expedition",
+		ExpeditionChapter: "ch2_clockwork_kiln",
+		Players: []protocol.CreateRoomPlayer{
+			{UserID: "p1", HeroID: "sun_wukong", CompanionID: "companion_jade_panda", SwornPartnerID: "p2", TeamID: 1},
+			{UserID: "p2", HeroID: "lin_chong", SwornPartnerID: "p1", TeamID: 1},
+		},
+	})
+	// Place p1 next to trapped p2 -> bond_rescue event
+	coop.mu.Lock()
+	coop.byUser["p1"].X, coop.byUser["p1"].Y = 2.5, 2.5
+	coop.byUser["p2"].X, coop.byUser["p2"].Y = 2.7, 2.5
+	coop.byUser["p2"].State = "trapped"
+	coop.byUser["p2"].TrappedSec = 3.0
+	coop.mu.Unlock()
+	coop.Step()
+	if coop.byUser["p2"].State != "alive" || coop.byUser["p1"].BondRescues != 1 {
+		t.Fatalf("expected sworn bond rescue, state=%s bondRescues=%d", coop.byUser["p2"].State, coop.byUser["p1"].BondRescues)
+	}
+
+	// Single-use coop_revive in coop_expedition (2nd attempt ignored)
+	coop.mu.Lock()
+	coop.byUser["p2"].State = "dead"
+	coop.mu.Unlock()
+	coop.ApplyCommand("p2", protocol.ClientCommand{Cmd: "coop_revive", Seq: 1})
+	if coop.byUser["p2"].State != "alive" || !coop.byUser["p2"].CoopReviveUsed {
+		t.Fatalf("expected first coop_revive to succeed in coop_expedition")
+	}
+	coop.mu.Lock()
+	coop.byUser["p2"].State = "dead"
+	coop.mu.Unlock()
+	coop.ApplyCommand("p2", protocol.ClientCommand{Cmd: "coop_revive", Seq: 2})
+	if coop.byUser["p2"].State != "dead" {
+		t.Fatalf("expected second coop_revive in same match to be ignored")
+	}
+
+	// Firework cap at 5
+	for i := 0; i < 8; i++ {
+		coop.ApplyCommand("p1", protocol.ClientCommand{Cmd: "cast_firework", Seq: 10 + i})
+	}
+	if coop.FireworksCast != 5 {
+		t.Fatalf("expected fireworks capped at 5, got %d", coop.FireworksCast)
+	}
+
+	// Chapter 2 boss check
+	coop.mu.Lock()
+	coop.minions = nil
+	coop.mu.Unlock()
+	coop.Step() // wave 2
+	coop.mu.Lock()
+	coop.minions = nil
+	coop.mu.Unlock()
+	coop.Step() // wave 3 boss
+	if coop.boss.ID != "clockwork_kiln_lord" {
+		t.Fatalf("expected ch2 boss clockwork_kiln_lord, got %+v", coop.boss)
+	}
+}

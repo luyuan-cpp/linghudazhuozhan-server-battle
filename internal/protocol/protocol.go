@@ -14,12 +14,17 @@ import (
 // All structs use flat JSON arrays compatible with Unity JsonUtility (no dynamic maps).
 
 type CreateRoomPlayer struct {
-	UserID       string `json:"user_id"`
-	Nickname     string `json:"nickname"`
-	HeroID       string `json:"hero_id"`
-	BubbleSkinID string `json:"bubble_skin_id"`
-	OutfitID     string `json:"outfit_id"`
-	TeamID       int    `json:"team_id"`
+	UserID         string `json:"user_id"`
+	Nickname       string `json:"nickname"`
+	HeroID         string `json:"hero_id"`
+	BubbleSkinID   string `json:"bubble_skin_id"`
+	OutfitID       string `json:"outfit_id"`
+	CompanionID    string `json:"companion_id"`
+	CompanionStage int    `json:"companion_stage"`
+	MountSkinID    string `json:"mount_skin_id"`
+	DyeID          string `json:"dye_id"`
+	SwornPartnerID string `json:"sworn_partner_id"`
+	TeamID         int    `json:"team_id"`
 }
 
 type CreateRoomReq struct {
@@ -27,7 +32,11 @@ type CreateRoomReq struct {
 	Mode              string             `json:"mode"`
 	MapID             string             `json:"map_id"`
 	Affix             string             `json:"affix"`
+	SecondaryAffix    string             `json:"secondary_affix"`
+	ExpeditionChapter string             `json:"expedition_chapter"`
 	TeamResonanceSkin string             `json:"team_resonance_skin"`
+	GoldenDuelActive  bool               `json:"golden_duel_active"`
+	PublicDuelTitle   string             `json:"public_duel_title"`
 	SettlementURL     string             `json:"settlement_url"`
 	Players           []CreateRoomPlayer `json:"players"`
 }
@@ -61,30 +70,38 @@ type ClientCommand struct {
 }
 
 type PlayerSnapshot struct {
-	UserID       string  `json:"user_id"`
-	Nickname     string  `json:"nickname"`
-	HeroID       string  `json:"hero_id"`
-	BubbleSkinID string  `json:"bubble_skin_id"`
-	OutfitID     string  `json:"outfit_id"`
-	TeamID       int     `json:"team_id"`
-	IsBot        bool    `json:"is_bot"`
-	Connected    bool    `json:"connected"`
-	X            float64 `json:"x"`
-	Y            float64 `json:"y"`
-	Facing       string  `json:"facing"`
-	State        string  `json:"state"` // alive, trapped, dead
-	TrappedSec   float64 `json:"trapped_sec"`
-	Speed        float64 `json:"speed"`
-	MaxBubbles   int     `json:"max_bubbles"`
-	Power        int     `json:"power"`
-	Needles      int     `json:"needles"`
-	CarryingBun  bool    `json:"carrying_bun"`
-	Kills        int     `json:"kills"`
-	Rescues      int     `json:"rescues"`
-	Pickups      int     `json:"pickups"`
-	BossDamage   int     `json:"boss_damage"`
-	BunDelivered int     `json:"bun_delivered"`
-	LastEmote    string  `json:"last_emote"`
+	UserID            string  `json:"user_id"`
+	Nickname          string  `json:"nickname"`
+	HeroID            string  `json:"hero_id"`
+	BubbleSkinID      string  `json:"bubble_skin_id"`
+	OutfitID          string  `json:"outfit_id"`
+	CompanionID       string  `json:"companion_id"`
+	CompanionStage    int     `json:"companion_stage"`
+	MountSkinID       string  `json:"mount_skin_id"`
+	MountVisualActive bool    `json:"mount_visual_active"`
+	DyeID             string  `json:"dye_id"`
+	SwornPartnerID    string  `json:"sworn_partner_id"`
+	TeamID            int     `json:"team_id"`
+	IsBot             bool    `json:"is_bot"`
+	Connected         bool    `json:"connected"`
+	X                 float64 `json:"x"`
+	Y                 float64 `json:"y"`
+	Facing            string  `json:"facing"`
+	State             string  `json:"state"` // alive, trapped, dead
+	TrappedSec        float64 `json:"trapped_sec"`
+	Speed             float64 `json:"speed"`
+	MaxBubbles        int     `json:"max_bubbles"`
+	Power             int     `json:"power"`
+	Needles           int     `json:"needles"`
+	CarryingBun       bool    `json:"carrying_bun"`
+	Kills             int     `json:"kills"`
+	Rescues           int     `json:"rescues"`
+	BondRescues       int     `json:"bond_rescues"`
+	CoopReviveUsed    bool    `json:"coop_revive_used"`
+	Pickups           int     `json:"pickups"`
+	BossDamage        int     `json:"boss_damage"`
+	BunDelivered      int     `json:"bun_delivered"`
+	LastEmote         string  `json:"last_emote"`
 }
 
 type BubbleSnapshot struct {
@@ -169,7 +186,12 @@ type SnapshotEnvelope struct {
 	Mode              string            `json:"mode"`
 	MapID             string            `json:"map_id"`
 	Affix             string            `json:"affix"`
+	SecondaryAffix    string            `json:"secondary_affix"`
+	ExpeditionChapter string            `json:"expedition_chapter"`
 	TeamResonanceSkin string            `json:"team_resonance_skin"`
+	GoldenDuelActive  bool              `json:"golden_duel_active"`
+	PublicDuelTitle   string            `json:"public_duel_title"`
+	FireworksCast     int               `json:"fireworks_cast"`
 	GridWidth         int               `json:"grid_width"`
 	GridHeight        int               `json:"grid_height"`
 	Phase             string            `json:"phase"` // running, finished
@@ -194,9 +216,11 @@ type PlayerSettlement struct {
 	UserID       string `json:"user_id"`
 	TeamID       int    `json:"team_id"`
 	HeroID       string `json:"hero_id"`
+	CompanionID  string `json:"companion_id"`
 	Won          bool   `json:"won"`
 	Kills        int    `json:"kills"`
 	Rescues      int    `json:"rescues"`
+	BondRescues  int    `json:"bond_rescues"`
 	Pickups      int    `json:"pickups"`
 	BossDamage   int    `json:"boss_damage"`
 	BunDelivered int    `json:"bun_delivered"`
@@ -209,9 +233,12 @@ type SettlementPayload struct {
 	Mode                string             `json:"mode"`
 	MapID               string             `json:"map_id"`
 	Affix               string             `json:"affix"`
+	ExpeditionChapter   string             `json:"expedition_chapter"`
 	WinnerTeam          int                `json:"winner_team"`
 	DurationSec         int                `json:"duration_sec"`
 	TeamResonanceActive bool               `json:"team_resonance_active"`
+	GoldenDuelActive    bool               `json:"golden_duel_active"`
+	FireworksCast       int                `json:"fireworks_cast"`
 	Players             []PlayerSettlement `json:"players"`
 }
 

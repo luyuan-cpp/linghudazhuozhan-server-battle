@@ -33,34 +33,42 @@ const (
 )
 
 type playerState struct {
-	UserID       string
-	Nickname     string
-	HeroID       string
-	BubbleSkinID string
-	OutfitID     string
-	TeamID       int
-	IsBot        bool
-	Connected    bool
-	X            float64
-	Y            float64
-	MoveDir      string
-	Facing       string
-	State        string // alive, trapped, dead
-	TrappedSec   float64
-	RespawnSec   float64
-	Speed        float64
-	MaxBubbles   int
-	Power        int
-	Needles      int
-	CarryingBun  bool
-	Kills        int
-	Rescues      int
-	Pickups      int
-	BossDamage   int
-	BunDelivered int
-	LastEmote    string
-	LastSeq      int
-	BotCooldown  float64
+	UserID            string
+	Nickname          string
+	HeroID            string
+	BubbleSkinID      string
+	OutfitID          string
+	CompanionID       string
+	CompanionStage    int
+	MountSkinID       string
+	MountVisualActive bool
+	DyeID             string
+	SwornPartnerID    string
+	TeamID            int
+	IsBot             bool
+	Connected         bool
+	X                 float64
+	Y                 float64
+	MoveDir           string
+	Facing            string
+	State             string // alive, trapped, dead
+	TrappedSec        float64
+	RespawnSec        float64
+	Speed             float64
+	MaxBubbles        int
+	Power             int
+	Needles           int
+	CarryingBun       bool
+	Kills             int
+	Rescues           int
+	BondRescues       int
+	CoopReviveUsed    bool
+	Pickups           int
+	BossDamage        int
+	BunDelivered      int
+	LastEmote         string
+	LastSeq           int
+	BotCooldown       float64
 }
 
 type bubbleState struct {
@@ -142,7 +150,12 @@ type RoomEngine struct {
 	Mode              string
 	MapID             string
 	Affix             string
+	SecondaryAffix    string
+	ExpeditionChapter string
 	TeamResonanceSkin string
+	GoldenDuelActive  bool
+	PublicDuelTitle   string
+	FireworksCast     int
 	SettlementURL     string
 
 	Tick         int
@@ -185,6 +198,11 @@ func NewRoomEngine(req protocol.CreateRoomReq) *RoomEngine {
 		mapID = "spring_town_01"
 	}
 	affix := normalizeAffix(req.Affix)
+	secAffix := normalizeSecondaryAffix(req.SecondaryAffix, affix)
+	chapter := req.ExpeditionChapter
+	if mode == "coop_expedition" && chapter == "" {
+		chapter = "ch1_dragon_lantern"
+	}
 	duration := 180.0
 	if mode == "coop_expedition" {
 		duration = 240.0
@@ -195,7 +213,11 @@ func NewRoomEngine(req protocol.CreateRoomReq) *RoomEngine {
 		Mode:              mode,
 		MapID:             mapID,
 		Affix:             affix,
+		SecondaryAffix:    secAffix,
+		ExpeditionChapter: chapter,
 		TeamResonanceSkin: req.TeamResonanceSkin,
+		GoldenDuelActive:  req.GoldenDuelActive,
+		PublicDuelTitle:   req.PublicDuelTitle,
 		SettlementURL:     req.SettlementURL,
 		Phase:             "running",
 		RemainingSec:      duration,
@@ -226,6 +248,20 @@ func normalizeAffix(a string) string {
 	default:
 		return "standard"
 	}
+}
+
+func normalizeSecondaryAffix(a, primary string) string {
+	switch a {
+	case "speed_festival", "chain_fire", "treasure_drop":
+		if a != primary {
+			return a
+		}
+	}
+	return ""
+}
+
+func (e *RoomEngine) hasAffix(name string) bool {
+	return e.Affix == name || e.SecondaryAffix == name
 }
 
 func normalizeHero(h string) string {
@@ -307,13 +343,13 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 	baseSpd := BaseSpeed
 	basePow := BasePower
 	baseNeedles := 1
-	if e.Affix == "speed_festival" {
+	if e.hasAffix("speed_festival") {
 		baseSpd = BaseSpeed * 1.2
 	}
-	if e.Affix == "chain_fire" {
+	if e.hasAffix("chain_fire") {
 		basePow = BasePower + 1
 	}
-	if e.Affix == "treasure_drop" {
+	if e.hasAffix("treasure_drop") {
 		baseNeedles = 2
 	}
 
@@ -332,23 +368,32 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 		if nick == "" {
 			nick = rp.UserID
 		}
+		compStage := rp.CompanionStage
+		if rp.CompanionID != "" && compStage < 1 {
+			compStage = 1
+		}
 		p := &playerState{
-			UserID:       rp.UserID,
-			Nickname:     nick,
-			HeroID:       normalizeHero(rp.HeroID),
-			BubbleSkinID: rp.BubbleSkinID,
-			OutfitID:     rp.OutfitID,
-			TeamID:       team,
-			IsBot:        false,
-			Connected:    false,
-			X:            float64(sp[0]) + 0.5,
-			Y:            float64(sp[1]) + 0.5,
-			Facing:       "S",
-			State:        "alive",
-			Speed:        baseSpd,
-			MaxBubbles:   BaseBubbles,
-			Power:        basePow,
-			Needles:      baseNeedles,
+			UserID:         rp.UserID,
+			Nickname:       nick,
+			HeroID:         normalizeHero(rp.HeroID),
+			BubbleSkinID:   rp.BubbleSkinID,
+			OutfitID:       rp.OutfitID,
+			CompanionID:    rp.CompanionID,
+			CompanionStage: compStage,
+			MountSkinID:    rp.MountSkinID,
+			DyeID:          rp.DyeID,
+			SwornPartnerID: rp.SwornPartnerID,
+			TeamID:         team,
+			IsBot:          false,
+			Connected:      false,
+			X:              float64(sp[0]) + 0.5,
+			Y:              float64(sp[1]) + 0.5,
+			Facing:         "S",
+			State:          "alive",
+			Speed:          baseSpd,
+			MaxBubbles:     BaseBubbles,
+			Power:          basePow,
+			Needles:        baseNeedles,
 		}
 		e.players = append(e.players, p)
 		e.byUser[p.UserID] = p
@@ -467,11 +512,18 @@ func (e *RoomEngine) spawnCoopWave(wave int) {
 		e.pushEvent("wave_start", "system", "第2波：露玉水团增援")
 	default:
 		hp := 4 + scale*2
+		bossID, bossName := "dragon_lantern_beast", "盘龙铜灯兽"
+		switch e.ExpeditionChapter {
+		case "ch2_clockwork_kiln":
+			bossID, bossName = "clockwork_kiln_lord", "机关炉魁"
+		case "ch3_jade_bay_palace":
+			bossID, bossName = "jade_bay_sovereign", "潮玉龙君"
+		}
 		e.grid[GridH/2][GridW/2] = tileEmpty
 		e.boss = bossState{
 			Active:    true,
-			ID:        "dragon_lantern_beast",
-			Name:      "盘龙铜灯兽",
+			ID:        bossID,
+			Name:      bossName,
 			Phase:     "arrival",
 			PhaseSec:  1.0,
 			X:         float64(GridW/2) + 0.5,
@@ -481,7 +533,7 @@ func (e *RoomEngine) spawnCoopWave(wave int) {
 			AttackCD:  2.5,
 			PatrolDir: 1.0,
 		}
-		e.pushEvent("boss_arrival", "boss", "第3波首领：盘龙铜灯兽登场")
+		e.pushEvent("boss_arrival", "boss", fmt.Sprintf("第3波首领：%s登场", bossName))
 	}
 }
 
@@ -567,6 +619,29 @@ func (e *RoomEngine) ApplyCommand(userID string, cmd protocol.ClientCommand) boo
 	case "emote":
 		p.LastEmote = cmd.EmoteID
 		e.pushEvent("emote", p.UserID, cmd.EmoteID)
+	case "cast_firework":
+		if e.FireworksCast < 5 {
+			e.FireworksCast++
+			e.pushEvent("celebration_firework", p.UserID, fmt.Sprintf("count=%d", e.FireworksCast))
+		}
+	case "coop_revive":
+		// Strictly PVE-only, at most once per match (zero PVP P2W revive!).
+		if e.Mode == "coop_expedition" && p.State == "dead" && !p.CoopReviveUsed {
+			p.CoopReviveUsed = true
+			p.State = "alive"
+			p.TrappedSec = 0
+			idx := 0
+			for i, pl := range e.players {
+				if pl == p {
+					idx = i
+					break
+				}
+			}
+			sp := spawnPoints[idx%4]
+			p.X = float64(sp[0]) + 0.5
+			p.Y = float64(sp[1]) + 0.5
+			e.pushEvent("coop_revive", p.UserID, "合作探险单局唯一自愿续命")
+		}
 	case "resign":
 		p.State = "dead"
 		p.MoveDir = ""
@@ -613,7 +688,7 @@ func (e *RoomEngine) placeBubbleLocked(p *playerState) bool {
 		return false
 	}
 	fuse := 2.5
-	if e.Affix == "chain_fire" {
+	if e.hasAffix("chain_fire") {
 		fuse = 2.1
 	}
 	pass := make(map[string]bool)
@@ -1016,7 +1091,7 @@ func (e *RoomEngine) addFlameLocked(gx, gy int, ownerID string) {
 
 func (e *RoomEngine) maybeSpawnPickupLocked(gx, gy int) {
 	rate := 0.40
-	if e.Affix == "treasure_drop" {
+	if e.hasAffix("treasure_drop") {
 		rate = 0.65
 	}
 	if e.randFloat() > rate {
@@ -1106,6 +1181,10 @@ func (e *RoomEngine) stepPickupsAndInteractionsLocked() {
 					}
 				case "speed":
 					p.Speed = math.Min(MaxSpeed, p.Speed+0.45)
+					if p.MountSkinID != "" && !p.MountVisualActive {
+						p.MountVisualActive = true
+						e.pushEvent("mount_transform", p.UserID, p.MountSkinID)
+					}
 				case "needle":
 					p.Needles++
 				}
@@ -1131,6 +1210,10 @@ func (e *RoomEngine) stepPickupsAndInteractionsLocked() {
 					b.TrappedSec = 0
 					a.Rescues++
 					e.pushEvent("rescued", a.UserID, b.UserID)
+					if (a.SwornPartnerID != "" && a.SwornPartnerID == b.UserID) || (b.SwornPartnerID != "" && b.SwornPartnerID == a.UserID) {
+						a.BondRescues++
+						e.pushEvent("bond_rescue", a.UserID, b.UserID)
+					}
 				} else {
 					b.State = "dead"
 					b.TrappedSec = 0
@@ -1329,30 +1412,38 @@ func (e *RoomEngine) Snapshot(msgType string) protocol.SnapshotEnvelope {
 	players := make([]protocol.PlayerSnapshot, 0, len(e.players))
 	for _, p := range e.players {
 		players = append(players, protocol.PlayerSnapshot{
-			UserID:       p.UserID,
-			Nickname:     p.Nickname,
-			HeroID:       p.HeroID,
-			BubbleSkinID: p.BubbleSkinID,
-			OutfitID:     p.OutfitID,
-			TeamID:       p.TeamID,
-			IsBot:        p.IsBot,
-			Connected:    p.Connected,
-			X:            math.Round(p.X*100) / 100,
-			Y:            math.Round(p.Y*100) / 100,
-			Facing:       p.Facing,
-			State:        p.State,
-			TrappedSec:   math.Round(p.TrappedSec*100) / 100,
-			Speed:        math.Round(p.Speed*100) / 100,
-			MaxBubbles:   p.MaxBubbles,
-			Power:        p.Power,
-			Needles:      p.Needles,
-			CarryingBun:  p.CarryingBun,
-			Kills:        p.Kills,
-			Rescues:      p.Rescues,
-			Pickups:      p.Pickups,
-			BossDamage:   p.BossDamage,
-			BunDelivered: p.BunDelivered,
-			LastEmote:    p.LastEmote,
+			UserID:            p.UserID,
+			Nickname:          p.Nickname,
+			HeroID:            p.HeroID,
+			BubbleSkinID:      p.BubbleSkinID,
+			OutfitID:          p.OutfitID,
+			CompanionID:       p.CompanionID,
+			CompanionStage:    p.CompanionStage,
+			MountSkinID:       p.MountSkinID,
+			MountVisualActive: p.MountVisualActive,
+			DyeID:             p.DyeID,
+			SwornPartnerID:    p.SwornPartnerID,
+			TeamID:            p.TeamID,
+			IsBot:             p.IsBot,
+			Connected:         p.Connected,
+			X:                 math.Round(p.X*100) / 100,
+			Y:                 math.Round(p.Y*100) / 100,
+			Facing:            p.Facing,
+			State:             p.State,
+			TrappedSec:        math.Round(p.TrappedSec*100) / 100,
+			Speed:             math.Round(p.Speed*100) / 100,
+			MaxBubbles:        p.MaxBubbles,
+			Power:             p.Power,
+			Needles:           p.Needles,
+			CarryingBun:       p.CarryingBun,
+			Kills:             p.Kills,
+			Rescues:           p.Rescues,
+			BondRescues:       p.BondRescues,
+			CoopReviveUsed:    p.CoopReviveUsed,
+			Pickups:           p.Pickups,
+			BossDamage:        p.BossDamage,
+			BunDelivered:      p.BunDelivered,
+			LastEmote:         p.LastEmote,
 		})
 	}
 	bubbles := make([]protocol.BubbleSnapshot, 0, len(e.bubbles))
@@ -1439,7 +1530,12 @@ func (e *RoomEngine) Snapshot(msgType string) protocol.SnapshotEnvelope {
 		Mode:              e.Mode,
 		MapID:             e.MapID,
 		Affix:             e.Affix,
+		SecondaryAffix:    e.SecondaryAffix,
+		ExpeditionChapter: e.ExpeditionChapter,
 		TeamResonanceSkin: e.TeamResonanceSkin,
+		GoldenDuelActive:  e.GoldenDuelActive,
+		PublicDuelTitle:   e.PublicDuelTitle,
+		FireworksCast:     e.FireworksCast,
 		GridWidth:         GridW,
 		GridHeight:        GridH,
 		Phase:             e.Phase,
@@ -1496,9 +1592,11 @@ func (e *RoomEngine) BuildSettlementOnce() (protocol.SettlementPayload, bool) {
 			UserID:       p.UserID,
 			TeamID:       p.TeamID,
 			HeroID:       p.HeroID,
+			CompanionID:  p.CompanionID,
 			Won:          won,
 			Kills:        p.Kills,
 			Rescues:      p.Rescues,
+			BondRescues:  p.BondRescues,
 			Pickups:      p.Pickups,
 			BossDamage:   p.BossDamage,
 			BunDelivered: p.BunDelivered,
@@ -1512,9 +1610,12 @@ func (e *RoomEngine) BuildSettlementOnce() (protocol.SettlementPayload, bool) {
 		Mode:                e.Mode,
 		MapID:               e.MapID,
 		Affix:               e.Affix,
+		ExpeditionChapter:   e.ExpeditionChapter,
 		WinnerTeam:          e.WinnerTeam,
 		DurationSec:         int(math.Ceil(e.ElapsedSec)),
 		TeamResonanceActive: e.TeamResonanceSkin != "",
+		GoldenDuelActive:    e.GoldenDuelActive,
+		FireworksCast:       e.FireworksCast,
 		Players:             results,
 	}, true
 }
