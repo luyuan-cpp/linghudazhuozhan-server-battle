@@ -69,6 +69,19 @@ type playerState struct {
 	LastEmote         string
 	LastSeq           int
 	BotCooldown       float64
+	BotPersona        string
+	BotTargetX        int
+	BotTargetY        int
+	BotIntent         string
+	BotCommitUntil    float64
+	BotNeedleDelay    float64
+	BotPauseSec       float64
+	BotEmoteCD        float64
+	BotOpenGreeted    bool
+	BotAggression     float64
+	BotFarmBias       float64
+	BotTrapBias       float64
+	BotRescueBias     float64
 }
 
 type bubbleState struct {
@@ -119,28 +132,40 @@ type bunState struct {
 }
 
 type bossState struct {
-	Active    bool
-	ID        string
-	Name      string
-	Phase     string // arrival, active, bump, defeat
-	PhaseSec  float64
-	X         float64
-	Y         float64
-	HP        int
-	MaxHP     int
-	AttackCD  float64
-	PatrolDir float64
+	Active          bool
+	ID              string
+	Name            string
+	Phase           string // arrival, active, bump, defeat
+	PhaseSec        float64
+	X               float64
+	Y               float64
+	HP              int
+	MaxHP           int
+	AttackCD        float64
+	PatrolDir       float64
+	Enraged         bool
+	TelegraphSec    float64
+	PendingSkill    string
+	SkillTargetX    int
+	SkillTargetY    int
+	SkillIndex      int
+	StunImmunitySec float64
+	HurtCooldownSec float64
+	Tactic          string
 }
 
 type minionState struct {
 	ID               int
 	Kind             string
+	Role             string
 	HasSecondaryCoat bool
 	X                float64
 	Y                float64
 	HP               int
 	DirX             float64
 	DirY             float64
+	ThinkCD          float64
+	HurtCooldownSec  float64
 }
 
 // RoomEngine is a self-contained deterministic 20Hz authoritative match simulation.
@@ -178,10 +203,15 @@ type RoomEngine struct {
 	boss       bossState
 	minions    []*minionState
 	events     []protocol.BattleEvent
-	nextID     int
-	rng        uint64
-	settled    bool
-	humanCount int
+	nextID             int
+	rng                uint64
+	settled            bool
+	humanCount         int
+	perceivedHumans    map[string]perceivedActor
+	perceiveCD         float64
+	humanBubblesPlaced int
+	humanTrappedCount  int
+	llmCalloutCD       float64
 }
 
 var spawnPoints = [4][2]int{
@@ -400,8 +430,35 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 		e.humanCount++
 	}
 
-	// Ensure instant solo play: in non-coop modes with 1 team present, fill balanced AI opponent(s).
-	if e.Mode != "coop_expedition" {
+	// Ensure instant solo play:
+	// - In non-coop modes with 1 team present, fill balanced human-like AI opponent(s).
+	// - In solo coop_expedition (1 human), add 1 helpful "partner" AI teammate with identical 0-P2W base stats.
+	heroes := []string{"guan_yu", "lin_chong", "sun_wukong", "zhao_yun"}
+	if e.Mode == "coop_expedition" {
+		if e.humanCount == 1 && len(e.players) < 4 {
+			idx := len(e.players)
+			sp := spawnPoints[idx]
+			bot := &playerState{
+				UserID:     fmt.Sprintf("bot_partner_%d", idx+1),
+				Nickname:   e.pickBotNickname(idx),
+				HeroID:     heroes[(idx+1)%len(heroes)],
+				TeamID:     1,
+				IsBot:      true,
+				Connected:  true,
+				X:          float64(sp[0]) + 0.5,
+				Y:          float64(sp[1]) + 0.5,
+				Facing:     "N",
+				State:      "alive",
+				Speed:      baseSpd,
+				MaxBubbles: BaseBubbles,
+				Power:      basePow,
+				Needles:    baseNeedles,
+			}
+			e.initBotPersona(bot, personaPartner)
+			e.players = append(e.players, bot)
+			e.byUser[bot.UserID] = bot
+		}
+	} else {
 		hasT1, hasT2 := false, false
 		for _, p := range e.players {
 			if p.TeamID == 1 {
@@ -410,13 +467,12 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 				hasT2 = true
 			}
 		}
-		heroes := []string{"guan_yu", "lin_chong", "sun_wukong", "zhao_yun"}
 		if !hasT2 && len(e.players) < 4 {
 			idx := len(e.players)
 			sp := spawnPoints[idx]
 			bot := &playerState{
 				UserID:     fmt.Sprintf("bot_%d", idx+1),
-				Nickname:   "灵葫演武傀儡",
+				Nickname:   e.pickBotNickname(idx),
 				HeroID:     heroes[idx%len(heroes)],
 				TeamID:     2,
 				IsBot:      true,
@@ -430,6 +486,7 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 				Power:      basePow,
 				Needles:    baseNeedles,
 			}
+			e.initBotPersona(bot, "")
 			e.players = append(e.players, bot)
 			e.byUser[bot.UserID] = bot
 		}
@@ -438,7 +495,7 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 			sp := spawnPoints[idx]
 			bot := &playerState{
 				UserID:     fmt.Sprintf("bot_%d", idx+1),
-				Nickname:   "云童演武傀儡",
+				Nickname:   e.pickBotNickname(idx),
 				HeroID:     heroes[idx%len(heroes)],
 				TeamID:     1,
 				IsBot:      true,
@@ -452,6 +509,7 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 				Power:      basePow,
 				Needles:    baseNeedles,
 			}
+			e.initBotPersona(bot, "")
 			e.players = append(e.players, bot)
 			e.byUser[bot.UserID] = bot
 		}
@@ -483,9 +541,14 @@ func (e *RoomEngine) spawnCoopWave(wave int) {
 			mx := 5 + (i*3)%(GridW-6)
 			my := 3 + (i*2)%(GridH-6)
 			e.grid[my][mx] = tileEmpty
+			role := minionRoleChaser
+			if i%2 == 1 {
+				role = minionRoleFlanker
+			}
 			e.minions = append(e.minions, &minionState{
 				ID:               e.allocID(),
 				Kind:             "dew_jade_slime",
+				Role:             role,
 				HasSecondaryCoat: true, // Uses d48dead2 cladorn13301 secondary layer
 				X:                float64(mx) + 0.5,
 				Y:                float64(my) + 0.5,
@@ -495,6 +558,7 @@ func (e *RoomEngine) spawnCoopWave(wave int) {
 		}
 		e.pushEvent("wave_start", "system", "第1波：露玉水团出阵")
 	case 2:
+		roles := [3]string{minionRoleChaser, minionRoleFlanker, minionRoleHarasser}
 		for i := 0; i < 2+scale; i++ {
 			mx := 3 + (i*2)%(GridW-6)
 			my := 5 + (i*3)%(GridH-7)
@@ -502,6 +566,7 @@ func (e *RoomEngine) spawnCoopWave(wave int) {
 			e.minions = append(e.minions, &minionState{
 				ID:               e.allocID(),
 				Kind:             "dew_jade_slime",
+				Role:             roles[i%len(roles)],
 				HasSecondaryCoat: true,
 				X:                float64(mx) + 0.5,
 				Y:                float64(my) + 0.5,
@@ -530,8 +595,9 @@ func (e *RoomEngine) spawnCoopWave(wave int) {
 			Y:         float64(GridH/2) + 0.5,
 			HP:        hp,
 			MaxHP:     hp,
-			AttackCD:  2.5,
+			AttackCD:  2.2,
 			PatrolDir: 1.0,
+			Tactic:    "balanced",
 		}
 		e.pushEvent("boss_arrival", "boss", fmt.Sprintf("第3波首领：%s登场", bossName))
 	}
@@ -595,7 +661,9 @@ func (e *RoomEngine) ApplyCommand(userID string, cmd protocol.ClientCommand) boo
 		p.MoveDir = ""
 	case "place_bubble":
 		if p.State == "alive" {
-			e.placeBubbleLocked(p)
+			if e.placeBubbleLocked(p) && !p.IsBot {
+				e.humanBubblesPlaced++
+			}
 		}
 	case "use_needle":
 		if p.State == "trapped" && p.Needles > 0 {
@@ -768,6 +836,7 @@ func (e *RoomEngine) activateNearestTriggerLocked(p *playerState) {
 			tr.Active = true
 			tr.Frame = (tr.Frame + 1) % tr.MaxFrames
 			e.pushEvent("map_trigger", p.UserID, fmt.Sprintf("%d:%d", tr.ElementID, tr.Frame))
+			e.onTriggerActivatedForBossLocked(p.UserID, tr.ElementID)
 			return
 		}
 	}
@@ -808,89 +877,6 @@ func (e *RoomEngine) Step() bool {
 	e.stepCoopLocked()
 	e.checkWinLocked()
 	return e.Phase == "finished"
-}
-
-func (e *RoomEngine) stepBotsLocked() {
-	dirs := [4]string{"N", "S", "E", "W"}
-	for _, p := range e.players {
-		if !p.IsBot || p.State == "dead" {
-			continue
-		}
-		if p.State == "trapped" {
-			if p.Needles > 0 {
-				p.Needles--
-				p.State = "alive"
-				p.TrappedSec = 0
-			}
-			continue
-		}
-		p.BotCooldown -= TickDt
-		if p.BotCooldown > 0 {
-			continue
-		}
-		p.BotCooldown = 0.25
-
-		gx, gy := int(math.Floor(p.X)), int(math.Floor(p.Y))
-		// If standing in danger from a bubble, flee to a safer adjacent tile.
-		if e.isTileInDanger(gx, gy) {
-			for _, d := range dirs {
-				dx, dy := dirDelta(d)
-				nx, ny := gx+dx, gy+dy
-				if e.isWalkableFor(p, nx, ny) && !e.isTileInDanger(nx, ny) {
-					p.MoveDir = d
-					p.Facing = d
-					break
-				}
-			}
-			continue
-		}
-
-		// Place bubble if next to a crate or opponent and an escape tile exists.
-		nearTarget := false
-		for _, d := range dirs {
-			dx, dy := dirDelta(d)
-			nx, ny := gx+dx, gy+dy
-			if inBounds(nx, ny) && e.grid[ny][nx] == tileCrate {
-				nearTarget = true
-			}
-		}
-		for _, other := range e.players {
-			if other.TeamID != p.TeamID && other.State == "alive" {
-				if math.Hypot(other.X-p.X, other.Y-p.Y) <= 2.2 {
-					nearTarget = true
-				}
-			}
-		}
-		if nearTarget && e.randFloat() < 0.35 {
-			e.placeBubbleLocked(p)
-		}
-
-		// Pick a valid walkable direction.
-		if p.MoveDir == "" || e.randFloat() < 0.35 {
-			start := int(e.randFloat()*4) % 4
-			for i := 0; i < 4; i++ {
-				d := dirs[(start+i)%4]
-				dx, dy := dirDelta(d)
-				if e.isWalkableFor(p, gx+dx, gy+dy) {
-					p.MoveDir = d
-					p.Facing = d
-					break
-				}
-			}
-		}
-	}
-}
-
-func (e *RoomEngine) isTileInDanger(gx, gy int) bool {
-	for _, b := range e.bubbles {
-		if b.GridX == gx && absInt(b.GridY-gy) <= b.Power {
-			return true
-		}
-		if b.GridY == gy && absInt(b.GridX-gx) <= b.Power {
-			return true
-		}
-	}
-	return false
 }
 
 func (e *RoomEngine) isWalkableFor(p *playerState, gx, gy int) bool {
@@ -1085,6 +1071,9 @@ func (e *RoomEngine) addFlameLocked(gx, gy int, ownerID string) {
 		if tr.GridX == gx && tr.GridY == gy {
 			tr.Active = true
 			tr.Frame = (tr.Frame + 1) % tr.MaxFrames
+			if ownerID != "boss" {
+				e.onTriggerActivatedForBossLocked(ownerID, tr.ElementID)
+			}
 		}
 	}
 }
@@ -1116,30 +1105,39 @@ func (e *RoomEngine) stepFlamesLocked() {
 				p.State = "trapped"
 				p.TrappedSec = TrappedTTL
 				p.MoveDir = ""
+				if !p.IsBot {
+					e.humanTrappedCount++
+				}
 				e.dropBunIfHeldLocked(p)
 				e.pushEvent("player_trapped", p.UserID, f.OwnerID)
 			}
 		}
-		// Check minion hits
-		for i := len(e.minions) - 1; i >= 0; i-- {
-			m := e.minions[i]
-			if int(math.Floor(m.X)) == f.GridX && int(math.Floor(m.Y)) == f.GridY {
-				m.HP--
-				if owner, ok := e.byUser[f.OwnerID]; ok {
-					owner.BossDamage += 10
-				}
-				if m.HP <= 0 {
-					e.minions = append(e.minions[:i], e.minions[i+1:]...)
-					e.pushEvent("minion_defeated", f.OwnerID, m.Kind)
+		// Check minion hits (boss's own lantern bubbles never hurt coop enemies)
+		if f.OwnerID != "boss" {
+			for i := len(e.minions) - 1; i >= 0; i-- {
+				m := e.minions[i]
+				if m.HurtCooldownSec <= 0 && int(math.Floor(m.X)) == f.GridX && int(math.Floor(m.Y)) == f.GridY {
+					m.HP--
+					m.HurtCooldownSec = FlameTTL + 0.05
+					if owner, ok := e.byUser[f.OwnerID]; ok {
+						owner.BossDamage += 10
+					}
+					if m.HP <= 0 {
+						e.minions = append(e.minions[:i], e.minions[i+1:]...)
+						e.pushEvent("minion_defeated", f.OwnerID, m.Kind)
+					}
 				}
 			}
 		}
-		// Check boss hits
-		if e.boss.Active && e.boss.Phase == "active" {
+		// Check boss hits (with brief i-frame so a single flame never ticks damage multiple times)
+		if f.OwnerID != "boss" && e.boss.Active && e.boss.HurtCooldownSec <= 0 && (e.boss.Phase == "active" || e.boss.Phase == "bump") {
 			if absInt(int(math.Floor(e.boss.X))-f.GridX) <= 1 && absInt(int(math.Floor(e.boss.Y))-f.GridY) <= 1 {
 				e.boss.HP--
+				e.boss.HurtCooldownSec = FlameTTL + 0.10
 				e.boss.Phase = "bump"
 				e.boss.PhaseSec = 0.45
+				e.boss.TelegraphSec = 0
+				e.boss.PendingSkill = ""
 				if owner, ok := e.byUser[f.OwnerID]; ok {
 					owner.BossDamage += 25
 				}
@@ -1148,7 +1146,7 @@ func (e *RoomEngine) stepFlamesLocked() {
 					e.boss.HP = 0
 					e.boss.Phase = "defeat"
 					e.boss.PhaseSec = 0.8
-					e.pushEvent("boss_defeat", f.OwnerID, "盘龙铜灯兽退场")
+					e.pushEvent("boss_defeat", f.OwnerID, fmt.Sprintf("%s退场", e.boss.Name))
 				}
 			}
 		}
@@ -1208,8 +1206,12 @@ func (e *RoomEngine) stepPickupsAndInteractionsLocked() {
 				if a.TeamID == b.TeamID {
 					b.State = "alive"
 					b.TrappedSec = 0
+					b.BotNeedleDelay = 0
 					a.Rescues++
 					e.pushEvent("rescued", a.UserID, b.UserID)
+					if b.IsBot {
+						e.emitBotEmoteLocked(b, "thanks")
+					}
 					if (a.SwornPartnerID != "" && a.SwornPartnerID == b.UserID) || (b.SwornPartnerID != "" && b.SwornPartnerID == a.UserID) {
 						a.BondRescues++
 						e.pushEvent("bond_rescue", a.UserID, b.UserID)
@@ -1218,6 +1220,9 @@ func (e *RoomEngine) stepPickupsAndInteractionsLocked() {
 					b.State = "dead"
 					b.TrappedSec = 0
 					a.Kills++
+					if a.IsBot {
+						e.emitBotEmoteLocked(a, "cheer")
+					}
 					if e.Mode == "bun_grab" {
 						b.RespawnSec = 3.0
 					}
@@ -1276,71 +1281,18 @@ func (e *RoomEngine) dropBunIfHeldLocked(p *playerState) {
 	}
 }
 
-func (e *RoomEngine) stepCoopLocked() {
-	if e.Mode != "coop_expedition" {
-		return
-	}
-	for _, m := range e.minions {
-		nx := m.X + m.DirX*1.8*TickDt
-		ny := m.Y + m.DirY*1.8*TickDt
-		gx, gy := int(math.Floor(nx)), int(math.Floor(ny))
-		if !inBounds(gx, gy) || e.grid[gy][gx] != tileEmpty {
-			m.DirX = -m.DirX
-			m.DirY = -m.DirY
-		} else {
-			m.X = nx
-			m.Y = ny
-		}
-		for _, p := range e.players {
-			if p.State == "alive" && math.Hypot(p.X-m.X, p.Y-m.Y) <= 0.65 {
-				p.State = "trapped"
-				p.TrappedSec = TrappedTTL
-				e.pushEvent("minion_trap", m.Kind, p.UserID)
-			}
-		}
-	}
-	if e.Wave < 3 && len(e.minions) == 0 {
-		e.spawnCoopWave(e.Wave + 1)
-		return
-	}
-	if e.boss.Active {
-		switch e.boss.Phase {
-		case "arrival", "bump":
-			e.boss.PhaseSec -= TickDt
-			if e.boss.PhaseSec <= 0 {
-				e.boss.Phase = "active"
-			}
-		case "defeat":
-			e.boss.PhaseSec -= TickDt
-			if e.boss.PhaseSec <= 0 {
-				e.boss.Active = false
-				e.Phase = "finished"
-				e.WinnerTeam = 1
-				e.pushEvent("coop_victory", "team1", "合作探险通关")
-			}
-		case "active":
-			nx := e.boss.X + e.boss.PatrolDir*2.0*TickDt
-			if nx < 2.5 || nx > float64(GridW)-2.5 {
-				e.boss.PatrolDir = -e.boss.PatrolDir
-			} else {
-				e.boss.X = nx
-			}
-		}
-	}
-}
-
 func (e *RoomEngine) checkWinLocked() {
 	if e.Phase != "running" {
 		return
 	}
 	if e.Mode == "coop_expedition" {
-		alive := 0
+		humanAlive := 0
 		for _, p := range e.players {
-			if p.State != "dead" {
-				alive++
+			if !p.IsBot && p.State != "dead" {
+				humanAlive++
 			}
 		}
-		if alive == 0 || e.RemainingSec <= 0 {
+		if humanAlive == 0 || e.RemainingSec <= 0 {
 			e.Phase = "finished"
 			e.WinnerTeam = 0
 			e.pushEvent("coop_failed", "system", "探险撤退")

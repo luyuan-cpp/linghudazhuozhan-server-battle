@@ -27,7 +27,8 @@ func main() {
 	}
 
 	srv := server.NewBattleServer(secret)
-	log.Printf("[lh-battle] listening on %s (env=%s)", addr, env)
+	llmEnabled, llmModel := srv.DirectorEnabled()
+	log.Printf("[lh-battle] listening on %s (env=%s, llm_slow_brain=%v, model=%q)", addr, env, llmEnabled, llmModel)
 	if err := http.ListenAndServe(addr, srv.Handler()); err != nil {
 		log.Fatal(err)
 	}

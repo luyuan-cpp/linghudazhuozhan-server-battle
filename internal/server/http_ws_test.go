@@ -8,8 +8,80 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/ai"
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/protocol"
 )
+
+func TestHealthAndSlowBrainNonBlockingIntegration(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"persona\":\"rusher\",\"aggression\":0.88,\"farm_bias\":0.35,\"trap_bias\":0.8,\"rescue_bias\":0.7,\"emote\":\"cheer\",\"callout\":\"道友接招！\"}"}}]}`))
+	}))
+	defer mockLLM.Close()
+
+	secret := "unit-test-strong-secret-key-123456"
+	srv := NewBattleServer(secret)
+	srv.SetDirector(ai.NewDirector(ai.LLMConfig{
+		Endpoint: mockLLM.URL,
+		Model:    "ollama-qwen2.5-3b",
+		Interval: 100 * time.Millisecond,
+		Timeout:  time.Second,
+	}))
+	h := srv.Handler()
+
+	recH := httptest.NewRecorder()
+	h.ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recH.Code != http.StatusOK {
+		t.Fatalf("expected 200 healthz, got %d", recH.Code)
+	}
+	var health struct {
+		OK                 bool   `json:"ok"`
+		LLMDirectorEnabled bool   `json:"llm_director_enabled"`
+		LLMModel           string `json:"llm_model"`
+	}
+	if err := json.Unmarshal(recH.Body.Bytes(), &health); err != nil || !health.LLMDirectorEnabled || health.LLMModel != "ollama-qwen2.5-3b" {
+		t.Fatalf("unexpected healthz response: %s", recH.Body.String())
+	}
+
+	body, _ := json.Marshal(protocol.CreateRoomReq{
+		RoomID:  "room_llm_async",
+		Mode:    "classic_pvp",
+		Players: []protocol.CreateRoomPlayer{{UserID: "u1", HeroID: "guan_yu", TeamID: 1}},
+	})
+	reqCreate := httptest.NewRequest(http.MethodPost, "/internal/rooms/create", bytes.NewReader(body))
+	reqCreate.Header.Set("X-LH-Signature", protocol.SignBytes(secret, body))
+	recCreate := httptest.NewRecorder()
+	h.ServeHTTP(recCreate, reqCreate)
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("create room failed: %d", recCreate.Code)
+	}
+
+	// Wait briefly for room loop to dispatch async slow-brain directive without blocking 20Hz loop.
+	deadline := time.Now().Add(2 * time.Second)
+	gotCallout := false
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		rs := srv.rooms["room_llm_async"]
+		srv.mu.RUnlock()
+		if rs != nil {
+			snap := rs.engine.Snapshot("snapshot")
+			for _, ev := range snap.Events {
+				if ev.Kind == "ai_callout" && ev.Detail == "道友接招！" {
+					gotCallout = true
+					break
+				}
+			}
+			if gotCallout {
+				rs.closeStop()
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !gotCallout {
+		t.Fatalf("expected async slow-brain LLM director to apply directive to active battle room")
+	}
+}
 
 func TestCORSAndCreateRoomSignatureGuard(t *testing.T) {
 	secret := "unit-test-strong-secret-key-123456"

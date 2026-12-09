@@ -2,13 +2,16 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/ai"
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/protocol"
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/sim"
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/ws"
@@ -22,6 +25,8 @@ type roomSession struct {
 	stopOnce    sync.Once
 	lastActive  time.Time
 	settledOnce sync.Once
+	llmInFlight atomic.Bool
+	lastLLMCall time.Time
 }
 
 func (rs *roomSession) closeStop() {
@@ -32,6 +37,7 @@ func (rs *roomSession) closeStop() {
 type BattleServer struct {
 	secret     string
 	httpClient *http.Client
+	director   *ai.Director
 
 	mu    sync.RWMutex
 	rooms map[string]*roomSession
@@ -43,10 +49,27 @@ func NewBattleServer(secret string) *BattleServer {
 		httpClient: &http.Client{
 			Timeout: 5 * time.Second,
 		},
-		rooms: make(map[string]*roomSession),
+		director: ai.NewDirector(ai.LoadConfigFromEnv()),
+		rooms:    make(map[string]*roomSession),
 	}
 	go s.gcLoop()
 	return s
+}
+
+func (s *BattleServer) SetDirector(d *ai.Director) {
+	s.mu.Lock()
+	s.director = d
+	s.mu.Unlock()
+}
+
+func (s *BattleServer) DirectorEnabled() (bool, string) {
+	s.mu.RLock()
+	d := s.director
+	s.mu.RUnlock()
+	if d == nil || !d.Enabled() {
+		return false, ""
+	}
+	return true, d.Model()
 }
 
 func (s *BattleServer) Handler() http.Handler {
@@ -79,12 +102,20 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 func (s *BattleServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	s.mu.RLock()
 	activeRooms := len(s.rooms)
+	d := s.director
 	s.mu.RUnlock()
+	llmEnabled := d != nil && d.Enabled()
+	llmModel := ""
+	if llmEnabled {
+		llmModel = d.Model()
+	}
 	writeJSON(w, http.StatusOK, struct {
-		OK          bool   `json:"ok"`
-		Service     string `json:"service"`
-		ActiveRooms int    `json:"active_rooms"`
-	}{OK: true, Service: "lh-battle", ActiveRooms: activeRooms})
+		OK                 bool   `json:"ok"`
+		Service            string `json:"service"`
+		ActiveRooms        int    `json:"active_rooms"`
+		LLMDirectorEnabled bool   `json:"llm_director_enabled"`
+		LLMModel           string `json:"llm_model,omitempty"`
+	}{OK: true, Service: "lh-battle", ActiveRooms: activeRooms, LLMDirectorEnabled: llmEnabled, LLMModel: llmModel})
 }
 
 func (s *BattleServer) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
@@ -224,6 +255,8 @@ func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
 func (s *BattleServer) runRoomLoop(rs *roomSession) {
 	ticker := time.NewTicker(time.Second / sim.TickRateHz)
 	defer ticker.Stop()
+	roomCtx, cancelRoom := context.WithCancel(context.Background())
+	defer cancelRoom()
 
 	for {
 		select {
@@ -236,12 +269,44 @@ func (s *BattleServer) runRoomLoop(rs *roomSession) {
 				s.sendSettlementAsync(rs)
 				return
 			}
+			// Optional non-blocking slow-brain LLM tactical director check (never blocks 20Hz simulation).
+			s.maybeDispatchSlowBrain(roomCtx, rs)
 			// Broadcast at 10Hz (every 2 ticks) to keep WebGL/MiniGame bandwidth lean while simulating at 20Hz.
 			if rs.engine.Tick%2 == 0 {
 				s.broadcast(rs, "snapshot")
 			}
 		}
 	}
+}
+
+func (s *BattleServer) maybeDispatchSlowBrain(ctx context.Context, rs *roomSession) {
+	s.mu.RLock()
+	d := s.director
+	s.mu.RUnlock()
+	if d == nil || !d.Enabled() {
+		return
+	}
+	now := time.Now()
+	if !rs.lastLLMCall.IsZero() && now.Sub(rs.lastLLMCall) < d.Interval() {
+		return
+	}
+	if d.CircuitOpen(now) || !rs.llmInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	digest := rs.engine.BuildTacticalDigest()
+	if !digest.HasBots && !digest.BossActive {
+		rs.llmInFlight.Store(false)
+		return
+	}
+	rs.lastLLMCall = now
+	go func() {
+		defer rs.llmInFlight.Store(false)
+		dir, err := d.Advise(ctx, digest)
+		if err != nil {
+			return
+		}
+		rs.engine.ApplyTacticalDirective(dir)
+	}()
 }
 
 func (s *BattleServer) broadcast(rs *roomSession, msgType string) {
