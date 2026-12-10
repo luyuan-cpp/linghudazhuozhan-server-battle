@@ -13,6 +13,11 @@ import (
 
 // All structs use flat JSON arrays compatible with Unity JsonUtility (no dynamic maps).
 
+type GridCoord struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
 type CreateRoomPlayer struct {
 	UserID         string `json:"user_id"`
 	Nickname       string `json:"nickname"`
@@ -37,6 +42,14 @@ type CreateRoomReq struct {
 	TeamResonanceSkin string             `json:"team_resonance_skin"`
 	GoldenDuelActive  bool               `json:"golden_duel_active"`
 	PublicDuelTitle   string             `json:"public_duel_title"`
+	BotDifficulty     string             `json:"bot_difficulty"`
+	PuzzleID          string             `json:"puzzle_id"`
+	PuzzleSpecRev     int                `json:"puzzle_spec_rev"`
+	IsAuthorVerify    bool               `json:"is_author_verify"`
+	WorkshopTileTheme string             `json:"workshop_tile_theme"`
+	BubbleLimit       int                `json:"bubble_limit"`
+	CustomCrates      []GridCoord        `json:"custom_crates"`
+	CustomWalls       []GridCoord        `json:"custom_walls"`
 	SettlementURL     string             `json:"settlement_url"`
 	Players           []CreateRoomPlayer `json:"players"`
 }
@@ -153,19 +166,26 @@ type BunSnapshot struct {
 }
 
 type BossSnapshot struct {
-	Active bool    `json:"active"`
-	ID     string  `json:"id"`
-	Name   string  `json:"name"`
-	Phase  string  `json:"phase"` // arrival, active, bump, defeat
-	X      float64 `json:"x"`
-	Y      float64 `json:"y"`
-	HP     int     `json:"hp"`
-	MaxHP  int     `json:"max_hp"`
+	Active       bool    `json:"active"`
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	Phase        string  `json:"phase"` // arrival, active, bump, defeat
+	X            float64 `json:"x"`
+	Y            float64 `json:"y"`
+	HP           int     `json:"hp"`
+	MaxHP        int     `json:"max_hp"`
+	Enraged      bool    `json:"enraged"`
+	TelegraphSec float64 `json:"telegraph_sec"`
+	PendingSkill string  `json:"pending_skill"`
+	SkillTargetX int     `json:"skill_target_x"`
+	SkillTargetY int     `json:"skill_target_y"`
+	Tactic       string  `json:"tactic"`
 }
 
 type MinionSnapshot struct {
 	ID               int     `json:"id"`
 	Kind             string  `json:"kind"` // dew_jade_slime (with d48dead2 secondary layer)
+	Role             string  `json:"role"` // chaser, flanker, harasser
 	HasSecondaryCoat bool    `json:"has_secondary_coat"`
 	X                float64 `json:"x"`
 	Y                float64 `json:"y"`
@@ -191,7 +211,11 @@ type SnapshotEnvelope struct {
 	TeamResonanceSkin string            `json:"team_resonance_skin"`
 	GoldenDuelActive  bool              `json:"golden_duel_active"`
 	PublicDuelTitle   string            `json:"public_duel_title"`
+	BotDifficulty     string            `json:"bot_difficulty"`
 	FireworksCast     int               `json:"fireworks_cast"`
+	PuzzleID          string            `json:"puzzle_id"`
+	WorkshopTileTheme string            `json:"workshop_tile_theme"`
+	BubblesRemaining  int               `json:"bubbles_remaining"`
 	GridWidth         int               `json:"grid_width"`
 	GridHeight        int               `json:"grid_height"`
 	Phase             string            `json:"phase"` // running, finished
@@ -204,6 +228,7 @@ type SnapshotEnvelope struct {
 	Bubbles           []BubbleSnapshot  `json:"bubbles"`
 	Flames            []FlameSnapshot   `json:"flames"`
 	Pickups           []PickupSnapshot  `json:"pickups"`
+	Walls             []GridCoord       `json:"walls,omitempty"`
 	Crates            []CrateSnapshot   `json:"crates"`
 	Triggers          []TriggerSnapshot `json:"triggers"`
 	Buns              []BunSnapshot     `json:"buns"`
@@ -234,6 +259,9 @@ type SettlementPayload struct {
 	MapID               string             `json:"map_id"`
 	Affix               string             `json:"affix"`
 	ExpeditionChapter   string             `json:"expedition_chapter"`
+	PuzzleID            string             `json:"puzzle_id"`
+	PuzzleSpecRev       int                `json:"puzzle_spec_rev"`
+	IsAuthorVerify      bool               `json:"is_author_verify"`
 	WinnerTeam          int                `json:"winner_team"`
 	DurationSec         int                `json:"duration_sec"`
 	TeamResonanceActive bool               `json:"team_resonance_active"`

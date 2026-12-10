@@ -37,9 +37,74 @@ type TacticalDirective struct {
 	Callout    string  `json:"callout"`
 }
 
+type botDifficultyProfile struct {
+	chainDepth       int
+	perceiveInterval float64
+	reactMin         float64
+	reactSpan        float64
+	dangerReactCap   float64
+	suboptimalChance float64
+	escapeMargin     float64
+	needleMin        float64
+	needleSpan       float64
+	chokeTrapEnabled bool
+}
+
+func (e *RoomEngine) botProfileLocked() botDifficultyProfile {
+	var prof botDifficultyProfile
+	switch e.BotDifficulty {
+	case "casual":
+		prof = botDifficultyProfile{
+			chainDepth:       1,
+			perceiveInterval: 0.30,
+			reactMin:         0.25,
+			reactSpan:        0.22,
+			dangerReactCap:   0.20,
+			suboptimalChance: 0.26,
+			escapeMargin:     0.32,
+			needleMin:        0.70,
+			needleSpan:       0.85,
+			chokeTrapEnabled: false,
+		}
+	case "master":
+		prof = botDifficultyProfile{
+			chainDepth:       -1, // Full chain-detonation horizon for master opponents.
+			perceiveInterval: 0.12,
+			reactMin:         0.11,
+			reactSpan:        0.11,
+			dangerReactCap:   0.09,
+			suboptimalChance: 0.04,
+			escapeMargin:     0.18,
+			needleMin:        0.38,
+			needleSpan:       0.48,
+			chokeTrapEnabled: true,
+		}
+	default: // normal
+		prof = botDifficultyProfile{
+			chainDepth:       2,
+			perceiveInterval: 0.20,
+			reactMin:         0.17,
+			reactSpan:        0.19,
+			dangerReactCap:   0.14,
+			suboptimalChance: 0.14,
+			escapeMargin:     0.25,
+			needleMin:        0.50,
+			needleSpan:       0.75,
+			chokeTrapEnabled: true,
+		}
+	}
+	// Subtle flow-preserving DDA for casual/normal only (strictly 0-P2W: never touches combat stats).
+	if e.Mode != "coop_expedition" && e.BotDifficulty != "master" && e.humanTrappedCount >= 2 {
+		prof.reactMin += 0.05
+		prof.suboptimalChance = math.Min(0.35, prof.suboptimalChance+0.08)
+	}
+	return prof
+}
+
 type TacticalDigest struct {
 	RoomID          string   `json:"room_id"`
 	Mode            string   `json:"mode"`
+	BotDifficulty   string   `json:"bot_difficulty"`
 	Chapter         string   `json:"chapter,omitempty"`
 	RemainingSec    float64  `json:"remaining_sec"`
 	Wave            int      `json:"wave"`
@@ -70,6 +135,13 @@ var humanlikeBotNames = []string{
 func (e *RoomEngine) pickBotNickname(slot int) string {
 	idx := (int(e.rng%uint64(len(humanlikeBotNames))) + slot) % len(humanlikeBotNames)
 	return humanlikeBotNames[idx]
+}
+
+// pickBotCosmeticBubble assigns a 0-P2W cosmetic bubble look so演武 bots resemble real players visually.
+func (e *RoomEngine) pickBotCosmeticBubble(slot int) string {
+	skins := [3]string{"", "1189", "1445"}
+	idx := (int((e.rng>>8)%uint64(len(skins))) + slot) % len(skins)
+	return skins[idx]
 }
 
 func (e *RoomEngine) initBotPersona(p *playerState, persona string) {
@@ -113,9 +185,9 @@ func (e *RoomEngine) initBotPersona(p *playerState, persona string) {
 	}
 }
 
-// updateDelayedPerceptionLocked refreshes a slightly lagged view of human players (~200ms)
+// updateDelayedPerceptionLocked refreshes a slightly lagged view of human players
 // so AI reacts naturally rather than reading the exact frame a player presses a key.
-func (e *RoomEngine) updateDelayedPerceptionLocked() {
+func (e *RoomEngine) updateDelayedPerceptionLocked(interval float64) {
 	if e.perceivedHumans == nil {
 		e.perceivedHumans = make(map[string]perceivedActor)
 	}
@@ -123,7 +195,10 @@ func (e *RoomEngine) updateDelayedPerceptionLocked() {
 	if e.perceiveCD > 0 && len(e.perceivedHumans) > 0 {
 		return
 	}
-	e.perceiveCD = 0.20
+	if interval <= 0 {
+		interval = 0.20
+	}
+	e.perceiveCD = interval
 	for _, p := range e.players {
 		e.perceivedHumans[p.UserID] = perceivedActor{
 			UserID:   p.UserID,
@@ -138,9 +213,16 @@ func (e *RoomEngine) updateDelayedPerceptionLocked() {
 	}
 }
 
-// computeBlastFieldLocked builds a time-to-blast grid [GridH][GridW] considering walls, crates,
-// sliding kicked bubbles, active flames (0.0), and recursive chain detonation propagation.
+// computeBlastFieldLocked builds a full chain-propagated time-to-blast grid [GridH][GridW].
 func (e *RoomEngine) computeBlastFieldLocked(extraBubble *bubbleState) [GridH][GridW]float64 {
+	return e.computeBlastFieldDepthLocked(extraBubble, -1)
+}
+
+// computeBlastFieldDepthLocked builds a time-to-blast grid [GridH][GridW] considering walls, crates,
+// sliding kicked bubbles, active flames (0.0), and bounded chain-detonation propagation depth.
+// maxChainHops < 0 computes full fixed-point propagation; 1 simulates casual humans who read direct blasts
+// plus immediate 1-hop chains without pre-solving deep multi-bomb traps.
+func (e *RoomEngine) computeBlastFieldDepthLocked(extraBubble *bubbleState, maxChainHops int) [GridH][GridW]float64 {
 	var field [GridH][GridW]float64
 	inf := math.Inf(1)
 	for y := 0; y < GridH; y++ {
@@ -200,11 +282,20 @@ func (e *RoomEngine) computeBlastFieldLocked(extraBubble *bubbleState) [GridH][G
 
 	dirs := [4][2]int{{0, -1}, {0, 1}, {1, 0}, {-1, 0}}
 
-	// Propagate chain-detonation times until fixed point.
-	for iter := 0; iter < len(list); iter++ {
+	// Propagate chain-detonation times up to maxChainHops (or fixed point if < 0).
+	maxIters := len(list)
+	if maxChainHops >= 0 && maxChainHops < maxIters {
+		maxIters = maxChainHops
+	}
+	for iter := 0; iter < maxIters; iter++ {
 		changed := false
+		prevFuse := make([]float64, len(list))
+		for i := range list {
+			prevFuse[i] = list[i].fuse
+		}
 		for i := range list {
 			bi := list[i]
+			srcFuse := prevFuse[i]
 			for _, d := range dirs {
 				for step := 1; step <= bi.power; step++ {
 					tx := bi.gx + d[0]*step
@@ -213,8 +304,8 @@ func (e *RoomEngine) computeBlastFieldLocked(extraBubble *bubbleState) [GridH][G
 						break
 					}
 					for j := range list {
-						if i != j && list[j].gx == tx && list[j].gy == ty && bi.fuse < list[j].fuse {
-							list[j].fuse = bi.fuse
+						if i != j && list[j].gx == tx && list[j].gy == ty && srcFuse < list[j].fuse {
+							list[j].fuse = srcFuse
 							changed = true
 						}
 					}
@@ -382,9 +473,24 @@ func (e *RoomEngine) emitBotEmoteLocked(p *playerState, emoteID string) {
 	e.pushEvent("emote", p.UserID, emoteID)
 }
 
+func (e *RoomEngine) emitBotCalloutLocked(p *playerState, text string) {
+	if p == nil || text == "" || e.ElapsedSec < e.llmCalloutCD {
+		return
+	}
+	runes := []rune(text)
+	if len(runes) > 28 {
+		text = string(runes[:28])
+	}
+	e.llmCalloutCD = e.ElapsedSec + 8.0
+	e.pushEvent("ai_callout", p.UserID, text)
+}
+
 func (e *RoomEngine) stepBotsLocked() {
-	e.updateDelayedPerceptionLocked()
-	field := e.computeBlastFieldLocked(nil)
+	prof := e.botProfileLocked()
+	e.updateDelayedPerceptionLocked(prof.perceiveInterval)
+	e.sampleHumanHabitsLocked()
+	e.maybeLocalHabitAdaptationLocked()
+	field := e.computeBlastFieldDepthLocked(nil, prof.chainDepth)
 
 	for _, p := range e.players {
 		if !p.IsBot || p.State == "dead" {
@@ -402,7 +508,7 @@ func (e *RoomEngine) stepBotsLocked() {
 
 		// Human-like trapped needle decision: never 0ms instant pop!
 		if p.State == "trapped" {
-			e.stepBotTrappedLocked(p)
+			e.stepBotTrappedLocked(p, prof)
 			continue
 		}
 		// Reset trapped needle timer while alive.
@@ -423,26 +529,26 @@ func (e *RoomEngine) stepBotsLocked() {
 		}
 
 		// Urgent danger overrides slow reaction cooldown after a brief human twitch window.
-		if inDangerNow && p.BotCooldown > 0.14 {
-			p.BotCooldown = 0.14
+		if inDangerNow && p.BotCooldown > prof.dangerReactCap {
+			p.BotCooldown = prof.dangerReactCap
 			continue
 		}
 
-		// Set next variable human-like decision interval (right-skewed 160ms..380ms).
+		// Set next variable human-like decision interval based on difficulty profile.
 		if inDangerNow {
-			p.BotCooldown = 0.12 + e.randFloat()*0.10
+			p.BotCooldown = math.Max(0.08, prof.dangerReactCap*0.85) + e.randFloat()*0.08
 		} else {
-			p.BotCooldown = 0.18 + e.randFloat()*0.20
+			p.BotCooldown = prof.reactMin + e.randFloat()*prof.reactSpan
 		}
 
-		e.decideBotActionLocked(p, gx, gy, &field)
+		e.decideBotActionLocked(p, gx, gy, &field, prof)
 	}
 }
 
-func (e *RoomEngine) stepBotTrappedLocked(p *playerState) {
+func (e *RoomEngine) stepBotTrappedLocked(p *playerState, prof botDifficultyProfile) {
 	if p.BotNeedleDelay <= 0 {
-		// Initialize human reaction delay on first trapped tick (0.50s ~ 1.25s).
-		p.BotNeedleDelay = 0.50 + e.randFloat()*0.75
+		// Initialize human reaction delay on first trapped tick based on difficulty profile.
+		p.BotNeedleDelay = prof.needleMin + e.randFloat()*prof.needleSpan
 		if e.randFloat() < 0.45 {
 			e.emitBotEmoteLocked(p, "sweat")
 		}
@@ -478,6 +584,60 @@ func (e *RoomEngine) stepBotTrappedLocked(p *playerState) {
 	e.pushEvent("needle_escape", p.UserID, "铜针自救脱困")
 }
 
+// chooseBestEscapeDirLocked picks the first step toward the safest reachable tile (preferring full safety + pickup).
+func (e *RoomEngine) chooseBestEscapeDirLocked(p *playerState, gx, gy int, field *[GridH][GridW]float64, bfs *bfsResult) string {
+	bestDir := ""
+	bestScore := -1e9
+	for y := 1; y < GridH-1; y++ {
+		for x := 1; x < GridW-1; x++ {
+			d := bfs.dist[y][x]
+			if d <= 0 {
+				continue
+			}
+			sc := -float64(d) * 3.0
+			if math.IsInf(field[y][x], 1) {
+				sc += 100.0
+			} else {
+				sc += field[y][x] * 12.0
+			}
+			// Prefer safe tiles that also have a pickup on them ("greedy human escape").
+			if e.hasPickupAt(x, y) {
+				sc += 6.0
+			}
+			if sc > bestScore {
+				bestScore = sc
+				bestDir = bfs.firstDir[y][x]
+			}
+		}
+	}
+	if bestDir != "" {
+		return bestDir
+	}
+	// Last-resort step to any walkable adjacent tile with higher blast time.
+	for _, d := range [4]string{"N", "S", "E", "W"} {
+		dx, dy := dirDelta(d)
+		nx, ny := gx+dx, gy+dy
+		if e.isWalkableFor(p, nx, ny) && field[ny][nx] > field[gy][gx] {
+			return d
+		}
+	}
+	return ""
+}
+
+// applyBotMoveDirLocked relies on the engine's per-tick bilateral corner slider to round corners cleanly
+// without overshooting during BotCooldown intervals.
+func (e *RoomEngine) applyBotMoveDirLocked(p *playerState, gx, gy int, dir string, field *[GridH][GridW]float64) {
+	if dir == "" {
+		p.MoveDir = ""
+		return
+	}
+	_ = gx
+	_ = gy
+	_ = field
+	p.MoveDir = dir
+	p.Facing = dir
+}
+
 type scoredGoal struct {
 	intent string
 	tx, ty int
@@ -485,50 +645,19 @@ type scoredGoal struct {
 	dir    string
 }
 
-func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[GridH][GridW]float64) {
-	bfs := e.bfsReachableLocked(p, gx, gy, field, -1, -1, 0.25)
+func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[GridH][GridW]float64, prof botDifficultyProfile) {
+	bfs := e.bfsReachableLocked(p, gx, gy, field, -1, -1, prof.escapeMargin)
 
 	// 1. Escape mode: if current tile is doomed soon, find nearest completely safe tile.
 	if field[gy][gx] <= 1.65 {
-		bestDir := ""
-		bestScore := -1e9
-		for y := 1; y < GridH-1; y++ {
-			for x := 1; x < GridW-1; x++ {
-				d := bfs.dist[y][x]
-				if d <= 0 {
-					continue
-				}
-				sc := -float64(d) * 3.0
-				if math.IsInf(field[y][x], 1) {
-					sc += 100.0
-				} else {
-					sc += field[y][x] * 12.0
-				}
-				// Prefer safe tiles that also have a pickup on them ("greedy human escape").
-				if e.hasPickupAt(x, y) {
-					sc += 6.0
-				}
-				if sc > bestScore {
-					bestScore = sc
-					bestDir = bfs.firstDir[y][x]
-				}
-			}
-		}
+		bestDir := e.chooseBestEscapeDirLocked(p, gx, gy, field, &bfs)
 		if bestDir != "" {
-			p.MoveDir = bestDir
-			p.Facing = bestDir
+			e.applyBotMoveDirLocked(p, gx, gy, bestDir, field)
 			p.BotIntent = "escape"
-			return
-		}
-		// Last-resort step to any walkable tile with higher blast time.
-		for _, d := range [4]string{"N", "S", "E", "W"} {
-			dx, dy := dirDelta(d)
-			nx, ny := gx+dx, gy+dy
-			if e.isWalkableFor(p, nx, ny) && field[ny][nx] > field[gy][gx] {
-				p.MoveDir = d
-				p.Facing = d
-				return
+			if field[gy][gx] <= 0.60 && e.randFloat() < 0.18 {
+				e.emitBotEmoteLocked(p, "sweat")
 			}
+			return
 		}
 		return
 	}
@@ -538,7 +667,9 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 		return
 	}
 
-	// 3. Evaluate candidate goals via Utility scoring + Commitment hysteresis.
+	// 3. Evaluate candidate goals via Utility scoring + Commitment hysteresis + match-phase pacing.
+	earlyPhase := e.ElapsedSec < 22.0
+	latePhase := e.RemainingSec <= 35.0
 	candidates := make([]scoredGoal, 0, 24)
 	addCandidate := func(intent string, tx, ty int, baseScore float64) {
 		if !inBounds(tx, ty) {
@@ -590,7 +721,7 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 		}
 	}
 
-	// 3c. Bun Grab mode objective.
+	// 3c. Bun Grab mode objective (deliver, grab, escort ally carrier, or intercept enemy carrier).
 	if e.Mode == "bun_grab" {
 		if p.CarryingBun {
 			goalX, goalY := spawnPoints[0][0], spawnPoints[0][1]
@@ -602,10 +733,35 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 			for _, bun := range e.buns {
 				if bun.HolderID == "" {
 					addCandidate("grab_bun", bun.GridX, bun.GridY, 92.0)
-				} else if holder, ok := e.byUser[bun.HolderID]; ok && holder.TeamID != p.TeamID && holder.State == "alive" {
-					// Intercept predicted path of opposing bun carrier.
-					ix, iy := e.predictTile(holder, 1)
-					addCandidate("intercept_bun", ix, iy, 88.0*(0.7+0.5*p.BotAggression))
+				} else if holder, ok := e.byUser[bun.HolderID]; ok && holder.State == "alive" {
+					if holder.TeamID != p.TeamID {
+						// Intercept predicted path of opposing bun carrier.
+						ix, iy := e.predictTile(holder, 1)
+						addCandidate("intercept_bun", ix, iy, 88.0*(0.7+0.5*p.BotAggression))
+					} else if holder != p {
+						// Escort allied bun carrier by screening near their lane.
+						ex, ey := e.nearestReachableTo(&bfs, int(math.Floor(holder.X)), int(math.Floor(holder.Y)))
+						if ex >= 0 {
+							addCandidate("escort_bun", ex, ey, 84.0*(0.7+0.4*p.BotRescueBias))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if e.Mode == "box_push" {
+		for y := 1; y < GridH-1; y++ {
+			for x := 1; x < GridW-1; x++ {
+				if e.grid[y][x] != tileCrate {
+					continue
+				}
+				for _, d := range [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}} {
+					px, py := x-d[0], y-d[1]
+					nx, ny := x+d[0], y+d[1]
+					if inBounds(px, py) && inBounds(nx, ny) && bfs.dist[py][px] >= 0 && e.grid[ny][nx] == tileEmpty {
+						addCandidate("push_setup", px, py, 64.0*(0.7+0.3*p.BotAggression))
+					}
 				}
 			}
 		}
@@ -649,9 +805,14 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 		addCandidate("pickup", pk.GridX, pk.GridY, need*(0.65+0.60*p.BotFarmBias))
 	}
 
-	// 3e. Crate farming (strong early game, fades once powered up).
+	// 3e. Crate farming (strong early game, fades once powered up or in late-match climax).
 	powerMaturity := float64(p.MaxBubbles-BaseBubbles)*0.18 + float64(p.Power-BasePower)*0.15
 	farmDrive := math.Max(0.25, 1.0-powerMaturity) * p.BotFarmBias
+	if earlyPhase {
+		farmDrive *= 1.18
+	} else if latePhase {
+		farmDrive *= 0.65
+	}
 	bestCrateX, bestCrateY, bestCrateScore := -1, -1, -1e9
 	for y := 1; y < GridH-1; y++ {
 		for x := 1; x < GridW-1; x++ {
@@ -684,7 +845,7 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 				obs = perceivedActor{X: foe.X, Y: foe.Y, Facing: foe.Facing}
 			}
 			fx, fy := int(math.Floor(obs.X)), int(math.Floor(obs.Y))
-			// Predict 1-2 tiles ahead along enemy facing for corner interception.
+			// Predict 1 tile ahead along enemy facing for corner interception.
 			dx, dy := dirDelta(obs.Facing)
 			leadX, leadY := fx+dx, fy+dy
 			if !inBounds(leadX, leadY) || e.grid[leadY][leadX] != tileEmpty {
@@ -694,6 +855,15 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 			ambX, ambY := e.nearestReachableTo(&bfs, leadX, leadY)
 			if ambX >= 0 {
 				pressure := 58.0 + 36.0*p.BotAggression + 18.0*powerMaturity
+				if earlyPhase && p.BotPersona != personaRusher {
+					pressure *= 0.85
+				}
+				if latePhase {
+					pressure += 22.0
+				}
+				if prof.chokeTrapEnabled && e.countOpenNeighbors(fx, fy) <= 2 {
+					pressure += 14.0 // Spot cornered enemy like a sharp human player.
+				}
 				addCandidate("harass", ambX, ambY, pressure)
 			}
 		}
@@ -734,7 +904,7 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 		return
 	}
 
-	// Pick top goal (with slight human imperfection: ~12% chance pick 2nd best when close in score).
+	// Pick top goal (with difficulty-scaled human imperfection when top-2 scores are close).
 	bestIdx := 0
 	secondIdx := -1
 	for i := 1; i < len(candidates); i++ {
@@ -746,7 +916,7 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 		}
 	}
 	chosen := candidates[bestIdx]
-	if secondIdx >= 0 && candidates[bestIdx].score-candidates[secondIdx].score < 10.0 && e.randFloat() < 0.14 {
+	if secondIdx >= 0 && candidates[bestIdx].score-candidates[secondIdx].score < 10.0 && e.randFloat() < prof.suboptimalChance {
 		chosen = candidates[secondIdx]
 	}
 
@@ -759,20 +929,16 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 	}
 
 	// 4. Decide whether to place a bubble right now (strictly gated by escape check & warm-up).
-	if e.ElapsedSec >= 0.70 && e.shouldBotPlaceBubbleLocked(p, gx, gy, chosen.intent) {
+	if e.ElapsedSec >= 0.70 && e.shouldBotPlaceBubbleLocked(p, gx, gy, chosen.intent, prof) {
 		if e.canEscapeIfPlaceBubbleLocked(p, gx, gy) {
 			if e.placeBubbleLocked(p) {
-				// Immediately recompute escape direction after dropping a bubble like a sharp player.
-				newField := e.computeBlastFieldLocked(nil)
-				newBFS := e.bfsReachableLocked(p, gx, gy, &newField, -1, -1, 0.22)
-				for _, d := range [4]string{"N", "S", "E", "W"} {
-					dx, dy := dirDelta(d)
-					nx, ny := gx+dx, gy+dy
-					if inBounds(nx, ny) && newBFS.dist[ny][nx] == 1 {
-						p.MoveDir = d
-						p.Facing = d
-						return
-					}
+				// Immediately turn into the true safest escape lane (never pick a dead-end neighbor).
+				newField := e.computeBlastFieldDepthLocked(nil, prof.chainDepth)
+				newBFS := e.bfsReachableLocked(p, gx, gy, &newField, -1, -1, prof.escapeMargin*0.9)
+				if escDir := e.chooseBestEscapeDirLocked(p, gx, gy, &newField, &newBFS); escDir != "" {
+					e.applyBotMoveDirLocked(p, gx, gy, escDir, &newField)
+					p.BotIntent = "escape"
+					return
 				}
 			}
 		}
@@ -790,14 +956,13 @@ func (e *RoomEngine) decideBotActionLocked(p *playerState, gx, gy int, field *[G
 			p.MoveDir = ""
 			return
 		}
-		p.MoveDir = chosen.dir
-		p.Facing = chosen.dir
+		e.applyBotMoveDirLocked(p, gx, gy, chosen.dir, field)
 	} else {
 		p.MoveDir = ""
 	}
 }
 
-func (e *RoomEngine) shouldBotPlaceBubbleLocked(p *playerState, gx, gy int, intent string) bool {
+func (e *RoomEngine) shouldBotPlaceBubbleLocked(p *playerState, gx, gy int, intent string, prof botDifficultyProfile) bool {
 	// Never waste bubbles while rushing to rescue a teammate or carrying the bun home.
 	if intent == "rescue" || intent == "deliver_bun" {
 		return false
@@ -806,7 +971,7 @@ func (e *RoomEngine) shouldBotPlaceBubbleLocked(p *playerState, gx, gy int, inte
 	if intent == "farm_crate" && e.countAdjacentCrates(gx, gy) > 0 {
 		return true
 	}
-	// Combat: place if an enemy is within blast cross / trap range (including corner lead).
+	// Combat: place if an enemy is within blast cross, corner choke, or double-bubble lane trap.
 	if e.Mode != "coop_expedition" {
 		for _, foe := range e.players {
 			if foe.TeamID == p.TeamID || foe.State != "alive" {
@@ -821,10 +986,20 @@ func (e *RoomEngine) shouldBotPlaceBubbleLocked(p *playerState, gx, gy int, inte
 			if dist <= 2 {
 				return true
 			}
-			// Line-of-sight cross trap or corner choke point.
+			// Classic player corner/choke trap: enemy has <= 2 exits nearby.
+			if prof.chokeTrapEnabled && dist <= 3 && e.countOpenNeighbors(fx, fy) <= 2 && e.randFloat() < (0.60+0.35*p.BotTrapBias) {
+				return true
+			}
+			// Line-of-sight cross trap or chain-seal follow-up.
 			if (fx == gx && absInt(fy-gy) <= p.Power+1) || (fy == gy && absInt(fx-gx) <= p.Power+1) {
-				if e.hasClearRay(gx, gy, fx, fy) && e.randFloat() < (0.45+0.45*p.BotTrapBias) {
-					return true
+				if e.hasClearRay(gx, gy, fx, fy) {
+					chance := 0.45 + 0.45*p.BotTrapBias
+					if prof.chokeTrapEnabled && e.hasOwnBubbleNearby(p.UserID, gx, gy, p.Power+1) {
+						chance += 0.20 // Follow-up second bubble to seal retreat lane.
+					}
+					if e.randFloat() < chance {
+						return true
+					}
 				}
 			}
 		}
@@ -848,38 +1023,69 @@ func (e *RoomEngine) shouldBotPlaceBubbleLocked(p *playerState, gx, gy int, inte
 	return false
 }
 
+func (e *RoomEngine) countOpenNeighbors(gx, gy int) int {
+	cnt := 0
+	for _, d := range [4][2]int{{0, -1}, {0, 1}, {1, 0}, {-1, 0}} {
+		nx, ny := gx+d[0], gy+d[1]
+		if inBounds(nx, ny) && e.grid[ny][nx] == tileEmpty && !e.hasBubbleAt(nx, ny) {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (e *RoomEngine) hasOwnBubbleNearby(userID string, gx, gy, radius int) bool {
+	for _, b := range e.bubbles {
+		if b.OwnerID == userID && absInt(b.GridX-gx)+absInt(b.GridY-gy) <= radius {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *RoomEngine) tryBotModeSkillLocked(p *playerState, gx, gy int, field *[GridH][GridW]float64) bool {
 	dirs := [4]string{"N", "S", "E", "W"}
-	// Kick a nearby bubble straight toward an opponent or boss (especially strong in soccer_kick or aggressive play).
+	// Kick a nearby bubble straight toward an opponent or boss, ensuring it won't blast an ally.
 	kickChance := 0.35 + 0.45*p.BotAggression
+	maxKickFuse := 1.85 // Prefer snappy "late-fuse" kicks like real players.
 	if e.Mode == "soccer_kick" {
 		kickChance = 0.90
+		maxKickFuse = 2.35
 	}
 	for _, d := range dirs {
 		dx, dy := dirDelta(d)
 		bx, by := gx+dx, gy+dy
-		if !e.hasBubbleAt(bx, by) {
+		bub := e.findBubbleAt(bx, by)
+		if bub == nil || bub.SlidingDir != "" || bub.FuseSec > maxKickFuse {
 			continue
 		}
-		if e.lineHasHostileTargetLocked(p, bx, by, dx, dy) && e.randFloat() < kickChance {
+		if e.lineHasHostileTargetLocked(p, bx, by, dx, dy) && e.kickIsSafeForAlliesLocked(p, bub, dx, dy) && e.randFloat() < kickChance {
 			p.Facing = d
 			if e.kickBubbleLocked(p) {
+				if e.randFloat() < 0.25 {
+					e.emitBotEmoteLocked(p, "smirk")
+				}
 				return true
 			}
 		}
 	}
 
-	// Push crate in box_push mode if it crushes an enemy right behind it.
+	// Push crate in box_push mode to crush an opponent or block an incoming pursuer.
 	if e.Mode == "box_push" {
 		for _, d := range dirs {
 			dx, dy := dirDelta(d)
 			tx, ty := gx+dx, gy+dy
 			nx, ny := tx+dx, ty+dy
-			if !inBounds(nx, ny) || e.grid[ty][tx] != tileCrate || e.grid[ny][nx] != tileEmpty {
+			if !inBounds(nx, ny) || e.grid[ty][tx] != tileCrate || e.grid[ny][nx] != tileEmpty || e.hasBubbleAt(nx, ny) {
 				continue
 			}
 			for _, foe := range e.players {
-				if foe.TeamID != p.TeamID && foe.State != "dead" && int(math.Floor(foe.X)) == nx && int(math.Floor(foe.Y)) == ny {
+				if foe.TeamID == p.TeamID || foe.State == "dead" {
+					continue
+				}
+				fx, fy := int(math.Floor(foe.X)), int(math.Floor(foe.Y))
+				// Direct crush on (nx, ny) or tactical lane block right in front of pursuer.
+				if (fx == nx && fy == ny) || (absInt(fx-nx)+absInt(fy-ny) == 1 && e.randFloat() < 0.35) {
 					p.Facing = d
 					if e.pushBoxLocked(p) {
 						return true
@@ -891,6 +1097,55 @@ func (e *RoomEngine) tryBotModeSkillLocked(p *playerState, gx, gy int, field *[G
 
 	_ = field
 	return false
+}
+
+func (e *RoomEngine) findBubbleAt(gx, gy int) *bubbleState {
+	for _, b := range e.bubbles {
+		if b.GridX == gx && b.GridY == gy {
+			return b
+		}
+	}
+	return nil
+}
+
+func (e *RoomEngine) kickIsSafeForAlliesLocked(p *playerState, bub *bubbleState, dx, dy int) bool {
+	cx, cy := bub.GridX, bub.GridY
+	maxSteps := int(math.Ceil(9.0 * bub.FuseSec))
+	if maxSteps > GridW+GridH {
+		maxSteps = GridW + GridH
+	}
+	for step := 1; step <= maxSteps; step++ {
+		nx, ny := cx+dx, cy+dy
+		if !inBounds(nx, ny) || e.grid[ny][nx] != tileEmpty || e.hasBubbleAt(nx, ny) {
+			break
+		}
+		cx, cy = nx, ny
+		// Reject kick if the sliding bubble is about to detonate right as it passes an ally.
+		tArrive := float64(step) / 9.0
+		if math.Abs(bub.FuseSec-tArrive) <= 0.45 {
+			for _, ally := range e.players {
+				if ally == p || ally.TeamID != p.TeamID || ally.State == "dead" {
+					continue
+				}
+				ax, ay := int(math.Floor(ally.X)), int(math.Floor(ally.Y))
+				if absInt(ax-cx)+absInt(ay-cy) <= bub.Power {
+					return false
+				}
+			}
+		}
+	}
+	for _, ally := range e.players {
+		if ally == p || ally.TeamID != p.TeamID || ally.State == "dead" {
+			continue
+		}
+		ax, ay := int(math.Floor(ally.X)), int(math.Floor(ally.Y))
+		if (ax == cx && absInt(ay-cy) <= bub.Power && e.hasClearRay(cx, cy, ax, ay)) ||
+			(ay == cy && absInt(ax-cx) <= bub.Power && e.hasClearRay(cx, cy, ax, ay)) ||
+			(ax == cx && ay == cy) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *RoomEngine) lineHasHostileTargetLocked(p *playerState, sx, sy, dx, dy int) bool {
@@ -1022,18 +1277,7 @@ func (e *RoomEngine) BuildTacticalDigest() TacticalDigest {
 		}
 	}
 
-	style := "balanced"
-	if e.ElapsedSec > 8 {
-		bpm := float64(e.humanBubblesPlaced) / (e.ElapsedSec / 60.0)
-		switch {
-		case bpm >= 22:
-			style = "aggressive_spammer"
-		case e.humanTrappedCount >= 2:
-			style = "error_prone_under_pressure"
-		case bpm <= 8:
-			style = "cautious_defensive"
-		}
-	}
+	style := e.classifyHumanStyleLocked()
 
 	botSummary := make([]string, 0, 2)
 	hasBots := false
@@ -1048,6 +1292,7 @@ func (e *RoomEngine) BuildTacticalDigest() TacticalDigest {
 	return TacticalDigest{
 		RoomID:          e.RoomID,
 		Mode:            e.Mode,
+		BotDifficulty:   e.BotDifficulty,
 		Chapter:         e.ExpeditionChapter,
 		RemainingSec:    math.Round(e.RemainingSec*10) / 10,
 		Wave:            e.Wave,
@@ -1106,14 +1351,8 @@ func (e *RoomEngine) ApplyTacticalDirective(dir TacticalDirective) bool {
 		if dir.Emote != "" && len(dir.Emote) <= 24 {
 			e.emitBotEmoteLocked(p, dir.Emote)
 		}
-		if dir.Callout != "" && e.ElapsedSec >= e.llmCalloutCD {
-			msg := dir.Callout
-			runes := []rune(msg)
-			if len(runes) > 28 {
-				msg = string(runes[:28])
-			}
-			e.llmCalloutCD = e.ElapsedSec + 10.0
-			e.pushEvent("ai_callout", p.UserID, msg)
+		if dir.Callout != "" {
+			e.emitBotCalloutLocked(p, dir.Callout)
 		}
 	}
 
@@ -1123,6 +1362,9 @@ func (e *RoomEngine) ApplyTacticalDirective(dir TacticalDirective) bool {
 			e.boss.Tactic = dir.BossTactic
 			applied = true
 		}
+	}
+	if applied {
+		e.lastLLMDirectiveAt = e.ElapsedSec
 	}
 	return applied
 }

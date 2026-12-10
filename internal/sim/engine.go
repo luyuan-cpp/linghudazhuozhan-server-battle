@@ -14,14 +14,17 @@ const (
 	GridH       = 13
 	TickRateHz  = 20
 	TickDt      = 1.0 / float64(TickRateHz)
-	BaseSpeed   = 4.2
-	MaxSpeed    = 6.4
-	BaseBubbles = 2
-	MaxBubbles  = 6
-	BasePower   = 2
-	MaxPower    = 6
-	TrappedTTL  = 4.0
-	FlameTTL    = 0.45
+	BaseSpeed     = 4.2
+	MaxSpeed      = 6.4
+	BaseBubbles   = 2
+	MaxBubbles    = 6
+	BasePower     = 2
+	MaxPower      = 6
+	MaxNeedles    = 3
+	TrappedTTL    = 4.0
+	FlameTTL      = 0.45
+	InputBufferS  = 0.15
+	CornerSlideTol = 0.44
 )
 
 type tileKind int
@@ -68,6 +71,8 @@ type playerState struct {
 	BunDelivered      int
 	LastEmote         string
 	LastSeq           int
+	BufferedCmd       string
+	BufferTTL         float64
 	BotCooldown       float64
 	BotPersona        string
 	BotTargetX        int
@@ -151,6 +156,7 @@ type bossState struct {
 	SkillIndex      int
 	StunImmunitySec float64
 	HurtCooldownSec float64
+	PostSkillPause  float64
 	Tactic          string
 }
 
@@ -180,7 +186,14 @@ type RoomEngine struct {
 	TeamResonanceSkin string
 	GoldenDuelActive  bool
 	PublicDuelTitle   string
+	BotDifficulty     string
 	FireworksCast     int
+	PuzzleID          string
+	PuzzleSpecRev     int
+	IsAuthorVerify    bool
+	WorkshopTileTheme string
+	BubbleLimit       int
+	BubblesRemaining  int
 	SettlementURL     string
 
 	Tick         int
@@ -211,6 +224,10 @@ type RoomEngine struct {
 	perceiveCD         float64
 	humanBubblesPlaced int
 	humanTrappedCount  int
+	humanCenterTicks   int
+	humanEdgeTicks     int
+	localAdaptCD       float64
+	lastLLMDirectiveAt float64
 	llmCalloutCD       float64
 }
 
@@ -236,6 +253,12 @@ func NewRoomEngine(req protocol.CreateRoomReq) *RoomEngine {
 	duration := 180.0
 	if mode == "coop_expedition" {
 		duration = 240.0
+	} else if mode == "workshop_puzzle" {
+		duration = 120.0
+	}
+	bubLimit := req.BubbleLimit
+	if mode == "workshop_puzzle" && bubLimit <= 0 {
+		bubLimit = 6
 	}
 
 	e := &RoomEngine{
@@ -248,15 +271,22 @@ func NewRoomEngine(req protocol.CreateRoomReq) *RoomEngine {
 		TeamResonanceSkin: req.TeamResonanceSkin,
 		GoldenDuelActive:  req.GoldenDuelActive,
 		PublicDuelTitle:   req.PublicDuelTitle,
+		BotDifficulty:     normalizeBotDifficulty(req.BotDifficulty),
+		PuzzleID:          req.PuzzleID,
+		PuzzleSpecRev:     req.PuzzleSpecRev,
+		IsAuthorVerify:    req.IsAuthorVerify,
+		WorkshopTileTheme: req.WorkshopTileTheme,
+		BubbleLimit:       bubLimit,
+		BubblesRemaining:  bubLimit,
 		SettlementURL:     req.SettlementURL,
 		Phase:             "running",
 		RemainingSec:      duration,
 		Wave:              1,
 		byUser:            make(map[string]*playerState),
 		nextID:            1,
-		rng:               0x9E3779B97F4A7C15 ^ uint64(len(req.RoomID)*1315423911+17),
+		rng:               seedFromRoomID(req.RoomID),
 	}
-	e.initGrid()
+	e.initGrid(req.CustomCrates, req.CustomWalls)
 	e.initPlayers(req.Players)
 	e.initModeEntities()
 	return e
@@ -264,7 +294,7 @@ func NewRoomEngine(req protocol.CreateRoomReq) *RoomEngine {
 
 func normalizeMode(m string) string {
 	switch m {
-	case "classic_pvp", "bun_grab", "box_push", "soccer_kick", "coop_expedition":
+	case "classic_pvp", "bun_grab", "box_push", "soccer_kick", "coop_expedition", "workshop_puzzle":
 		return m
 	default:
 		return "classic_pvp"
@@ -303,6 +333,27 @@ func normalizeHero(h string) string {
 	}
 }
 
+func normalizeBotDifficulty(d string) string {
+	switch d {
+	case "casual", "normal", "master":
+		return d
+	default:
+		return "normal"
+	}
+}
+
+func seedFromRoomID(roomID string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(roomID); i++ {
+		h ^= uint64(roomID[i])
+		h *= 1099511628211
+	}
+	if h == 0 {
+		h = 0x9E3779B97F4A7C15
+	}
+	return h
+}
+
 func (e *RoomEngine) randFloat() float64 {
 	e.rng ^= e.rng << 13
 	e.rng ^= e.rng >> 7
@@ -310,7 +361,38 @@ func (e *RoomEngine) randFloat() float64 {
 	return float64(e.rng&0xFFFF) / 65536.0
 }
 
-func (e *RoomEngine) initGrid() {
+func (e *RoomEngine) initGrid(customCrates, customWalls []protocol.GridCoord) {
+	if e.Mode == "workshop_puzzle" {
+		for y := 0; y < GridH; y++ {
+			for x := 0; x < GridW; x++ {
+				if x == 0 || y == 0 || x == GridW-1 || y == GridH-1 {
+					e.grid[y][x] = tileWall
+				} else {
+					e.grid[y][x] = tileEmpty
+				}
+			}
+		}
+		for _, w := range customWalls {
+			if w.X > 0 && w.X < GridW-1 && w.Y > 0 && w.Y < GridH-1 && !(w.X == 1 && w.Y == 1) {
+				e.grid[w.Y][w.X] = tileWall
+			}
+		}
+		placed := 0
+		for _, c := range customCrates {
+			if c.X > 0 && c.X < GridW-1 && c.Y > 0 && c.Y < GridH-1 && !(c.X == 1 && c.Y == 1) && e.grid[c.Y][c.X] == tileEmpty {
+				e.grid[c.Y][c.X] = tileCrate
+				placed++
+			}
+		}
+		if placed == 0 {
+			e.grid[1][3] = tileCrate
+		}
+		e.triggers = []*triggerState{
+			{ElementID: 17021, GridX: 7, GridY: 3, MaxFrames: 4, Kind: "stone_gate"},
+		}
+		return
+	}
+
 	for y := 0; y < GridH; y++ {
 		for x := 0; x < GridW; x++ {
 			if x == 0 || y == 0 || x == GridW-1 || y == GridH-1 {
@@ -323,18 +405,28 @@ func (e *RoomEngine) initGrid() {
 		}
 	}
 
-	// Place destructible crates away from 4 corner spawn safe zones.
-	for y := 1; y < GridH-1; y++ {
+	// Place destructible crates with strict 4-quadrant & 180-degree fairness across all 4 spawns.
+	for y := 1; y <= GridH/2; y++ {
 		for x := 1; x < GridW-1; x++ {
-			if e.grid[y][x] != tileEmpty || isSpawnSafe(x, y) {
+			if y == GridH/2 && x > GridW/2 {
 				continue
 			}
-			// Keep center row/col slightly open in coop_expedition & bun_grab.
-			if e.Mode == "coop_expedition" && (y == GridH/2 || x == GridW/2) {
+			mx, my := GridW-1-x, GridH-1-y
+			if e.grid[y][x] != tileEmpty || e.grid[my][mx] != tileEmpty {
 				continue
 			}
-			if (x+y)%3 == 0 || (x*3+y*5)%7 == 0 {
+			if isSpawnSafe(x, y) || isSpawnSafe(mx, my) {
+				continue
+			}
+			// Keep center row/col slightly open in coop_expedition.
+			if e.Mode == "coop_expedition" && (y == GridH/2 || x == GridW/2 || my == GridH/2 || mx == GridW/2) {
+				continue
+			}
+			fx := min(x, mx)
+			fy := min(y, my)
+			if (fx+fy)%3 == 0 || (fx*3+fy*5)%7 == 0 {
 				e.grid[y][x] = tileCrate
+				e.grid[my][mx] = tileCrate
 			}
 		}
 	}
@@ -389,7 +481,7 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 		}
 		sp := spawnPoints[i]
 		team := rp.TeamID
-		if e.Mode == "coop_expedition" {
+		if e.Mode == "coop_expedition" || e.Mode == "workshop_puzzle" {
 			team = 1
 		} else if team != 1 && team != 2 {
 			team = (i % 2) + 1
@@ -439,26 +531,27 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 			idx := len(e.players)
 			sp := spawnPoints[idx]
 			bot := &playerState{
-				UserID:     fmt.Sprintf("bot_partner_%d", idx+1),
-				Nickname:   e.pickBotNickname(idx),
-				HeroID:     heroes[(idx+1)%len(heroes)],
-				TeamID:     1,
-				IsBot:      true,
-				Connected:  true,
-				X:          float64(sp[0]) + 0.5,
-				Y:          float64(sp[1]) + 0.5,
-				Facing:     "N",
-				State:      "alive",
-				Speed:      baseSpd,
-				MaxBubbles: BaseBubbles,
-				Power:      basePow,
-				Needles:    baseNeedles,
+				UserID:       fmt.Sprintf("bot_partner_%d", idx+1),
+				Nickname:     e.pickBotNickname(idx),
+				HeroID:       heroes[(idx+1)%len(heroes)],
+				BubbleSkinID: e.pickBotCosmeticBubble(idx),
+				TeamID:       1,
+				IsBot:        true,
+				Connected:    true,
+				X:            float64(sp[0]) + 0.5,
+				Y:            float64(sp[1]) + 0.5,
+				Facing:       "N",
+				State:        "alive",
+				Speed:        baseSpd,
+				MaxBubbles:   BaseBubbles,
+				Power:        basePow,
+				Needles:      baseNeedles,
 			}
 			e.initBotPersona(bot, personaPartner)
 			e.players = append(e.players, bot)
 			e.byUser[bot.UserID] = bot
 		}
-	} else {
+	} else if e.Mode != "workshop_puzzle" {
 		hasT1, hasT2 := false, false
 		for _, p := range e.players {
 			if p.TeamID == 1 {
@@ -471,20 +564,21 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 			idx := len(e.players)
 			sp := spawnPoints[idx]
 			bot := &playerState{
-				UserID:     fmt.Sprintf("bot_%d", idx+1),
-				Nickname:   e.pickBotNickname(idx),
-				HeroID:     heroes[idx%len(heroes)],
-				TeamID:     2,
-				IsBot:      true,
-				Connected:  true,
-				X:          float64(sp[0]) + 0.5,
-				Y:          float64(sp[1]) + 0.5,
-				Facing:     "N",
-				State:      "alive",
-				Speed:      baseSpd,
-				MaxBubbles: BaseBubbles,
-				Power:      basePow,
-				Needles:    baseNeedles,
+				UserID:       fmt.Sprintf("bot_%d", idx+1),
+				Nickname:     e.pickBotNickname(idx),
+				HeroID:       heroes[idx%len(heroes)],
+				BubbleSkinID: e.pickBotCosmeticBubble(idx),
+				TeamID:       2,
+				IsBot:        true,
+				Connected:    true,
+				X:            float64(sp[0]) + 0.5,
+				Y:            float64(sp[1]) + 0.5,
+				Facing:       "N",
+				State:        "alive",
+				Speed:        baseSpd,
+				MaxBubbles:   BaseBubbles,
+				Power:        basePow,
+				Needles:      baseNeedles,
 			}
 			e.initBotPersona(bot, "")
 			e.players = append(e.players, bot)
@@ -494,20 +588,21 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 			idx := len(e.players)
 			sp := spawnPoints[idx]
 			bot := &playerState{
-				UserID:     fmt.Sprintf("bot_%d", idx+1),
-				Nickname:   e.pickBotNickname(idx),
-				HeroID:     heroes[idx%len(heroes)],
-				TeamID:     1,
-				IsBot:      true,
-				Connected:  true,
-				X:          float64(sp[0]) + 0.5,
-				Y:          float64(sp[1]) + 0.5,
-				Facing:     "S",
-				State:      "alive",
-				Speed:      baseSpd,
-				MaxBubbles: BaseBubbles,
-				Power:      basePow,
-				Needles:    baseNeedles,
+				UserID:       fmt.Sprintf("bot_%d", idx+1),
+				Nickname:     e.pickBotNickname(idx),
+				HeroID:       heroes[idx%len(heroes)],
+				BubbleSkinID: e.pickBotCosmeticBubble(idx),
+				TeamID:       1,
+				IsBot:        true,
+				Connected:    true,
+				X:            float64(sp[0]) + 0.5,
+				Y:            float64(sp[1]) + 0.5,
+				Facing:       "S",
+				State:        "alive",
+				Speed:        baseSpd,
+				MaxBubbles:   BaseBubbles,
+				Power:        basePow,
+				Needles:      baseNeedles,
 			}
 			e.initBotPersona(bot, "")
 			e.players = append(e.players, bot)
@@ -661,8 +756,15 @@ func (e *RoomEngine) ApplyCommand(userID string, cmd protocol.ClientCommand) boo
 		p.MoveDir = ""
 	case "place_bubble":
 		if p.State == "alive" {
-			if e.placeBubbleLocked(p) && !p.IsBot {
-				e.humanBubblesPlaced++
+			if e.placeBubbleLocked(p) {
+				if !p.IsBot {
+					e.humanBubblesPlaced++
+				}
+				p.BufferedCmd = ""
+				p.BufferTTL = 0
+			} else {
+				p.BufferedCmd = "place_bubble"
+				p.BufferTTL = InputBufferS
 			}
 		}
 	case "use_needle":
@@ -670,11 +772,22 @@ func (e *RoomEngine) ApplyCommand(userID string, cmd protocol.ClientCommand) boo
 			p.Needles--
 			p.State = "alive"
 			p.TrappedSec = 0
+			p.BufferedCmd = ""
+			p.BufferTTL = 0
 			e.pushEvent("needle_escape", p.UserID, "铜针自救脱困")
+		} else if p.Needles > 0 {
+			p.BufferedCmd = "use_needle"
+			p.BufferTTL = InputBufferS
 		}
 	case "kick_bubble":
 		if p.State == "alive" {
-			e.kickBubbleLocked(p)
+			if e.kickBubbleLocked(p) {
+				p.BufferedCmd = ""
+				p.BufferTTL = 0
+			} else {
+				p.BufferedCmd = "kick_bubble"
+				p.BufferTTL = InputBufferS
+			}
 		}
 	case "push_box":
 		if p.State == "alive" {
@@ -754,6 +867,12 @@ func (e *RoomEngine) placeBubbleLocked(p *playerState) bool {
 	}
 	if owned >= p.MaxBubbles {
 		return false
+	}
+	if e.Mode == "workshop_puzzle" && e.BubbleLimit > 0 {
+		if e.BubblesRemaining <= 0 {
+			return false
+		}
+		e.BubblesRemaining--
 	}
 	fuse := 2.5
 	if e.hasAffix("chain_fire") {
@@ -874,9 +993,52 @@ func (e *RoomEngine) Step() bool {
 	e.stepBubblesLocked()
 	e.stepFlamesLocked()
 	e.stepPickupsAndInteractionsLocked()
+	e.consumeBufferedCommandsLocked()
 	e.stepCoopLocked()
 	e.checkWinLocked()
 	return e.Phase == "finished"
+}
+
+func (e *RoomEngine) consumeBufferedCommandsLocked() {
+	for _, p := range e.players {
+		if p.BufferedCmd == "" || p.BufferTTL <= 0 {
+			p.BufferedCmd = ""
+			p.BufferTTL = 0
+			continue
+		}
+		consumed := false
+		switch p.BufferedCmd {
+		case "place_bubble":
+			if p.State == "alive" && e.placeBubbleLocked(p) {
+				if !p.IsBot {
+					e.humanBubblesPlaced++
+				}
+				consumed = true
+			}
+		case "use_needle":
+			if p.State == "trapped" && p.Needles > 0 {
+				p.Needles--
+				p.State = "alive"
+				p.TrappedSec = 0
+				e.pushEvent("needle_escape", p.UserID, "铜针自救脱困")
+				consumed = true
+			}
+		case "kick_bubble":
+			if p.State == "alive" && e.kickBubbleLocked(p) {
+				consumed = true
+			}
+		}
+		if consumed {
+			p.BufferedCmd = ""
+			p.BufferTTL = 0
+		} else {
+			p.BufferTTL -= TickDt
+			if p.BufferTTL <= 0 {
+				p.BufferedCmd = ""
+				p.BufferTTL = 0
+			}
+		}
+	}
 }
 
 func (e *RoomEngine) isWalkableFor(p *playerState, gx, gy int) bool {
@@ -934,35 +1096,80 @@ func (e *RoomEngine) stepPlayersLocked() {
 		nx := p.X + float64(dx)*dist
 		ny := p.Y + float64(dy)*dist
 
-		// Corner-slide alignment: gently pull toward lane center on perpendicular axis.
+		gx, gy := int(math.Floor(p.X)), int(math.Floor(p.Y))
+		probeX := int(math.Floor(nx + float64(dx)*0.34))
+		probeY := int(math.Floor(ny + float64(dy)*0.34))
+
+		// Prevent stepping past an unwalkable intermediate tile at high speed.
+		aheadBlocked := !e.isWalkableFor(p, probeX, probeY)
+		if !aheadBlocked && (probeX != gx || probeY != gy) && !e.isWalkableFor(p, gx+dx, gy+dy) {
+			aheadBlocked = true
+		}
+
+		// Bilateral corner-sliding: align smoothly toward open lane or slide past corner pillars.
 		if dx != 0 {
-			centerY := math.Floor(p.Y) + 0.5
-			if math.Abs(centerY-p.Y) <= 0.35 {
-				ny = moveToward(p.Y, centerY, dist*0.85)
+			centerY := float64(gy) + 0.5
+			if !aheadBlocked {
+				if math.Abs(centerY-p.Y) <= 0.36 {
+					ny = moveToward(p.Y, centerY, dist*0.85)
+				}
+			} else {
+				fracY := p.Y - float64(gy)
+				if fracY <= CornerSlideTol && e.isWalkableFor(p, gx, gy-1) && e.isWalkableFor(p, gx+dx, gy-1) {
+					p.Y = moveToward(p.Y, float64(gy-1)+0.5, dist*0.95)
+					continue
+				} else if (1.0-fracY) <= CornerSlideTol && e.isWalkableFor(p, gx, gy+1) && e.isWalkableFor(p, gx+dx, gy+1) {
+					p.Y = moveToward(p.Y, float64(gy+1)+0.5, dist*0.95)
+					continue
+				}
 			}
 		} else if dy != 0 {
-			centerX := math.Floor(p.X) + 0.5
-			if math.Abs(centerX-p.X) <= 0.35 {
-				nx = moveToward(p.X, centerX, dist*0.85)
+			centerX := float64(gx) + 0.5
+			if !aheadBlocked {
+				if math.Abs(centerX-p.X) <= 0.36 {
+					nx = moveToward(p.X, centerX, dist*0.85)
+				}
+			} else {
+				fracX := p.X - float64(gx)
+				if fracX <= CornerSlideTol && e.isWalkableFor(p, gx-1, gy) && e.isWalkableFor(p, gx-1, gy+dy) {
+					p.X = moveToward(p.X, float64(gx-1)+0.5, dist*0.95)
+					continue
+				} else if (1.0-fracX) <= CornerSlideTol && e.isWalkableFor(p, gx+1, gy) && e.isWalkableFor(p, gx+1, gy+dy) {
+					p.X = moveToward(p.X, float64(gx+1)+0.5, dist*0.95)
+					continue
+				}
 			}
 		}
 
-		probeX := int(math.Floor(nx + float64(dx)*0.32))
-		probeY := int(math.Floor(ny + float64(dy)*0.32))
-		if e.isWalkableFor(p, probeX, probeY) {
+		// Re-probe after lane-centering adjustment.
+		probeX = int(math.Floor(nx + float64(dx)*0.34))
+		probeY = int(math.Floor(ny + float64(dy)*0.34))
+		if e.isWalkableFor(p, probeX, probeY) && ((probeX == gx && probeY == gy) || e.isWalkableFor(p, gx+dx, gy+dy)) {
 			p.X = nx
 			p.Y = ny
 		} else {
-			// Clamp cleanly to current tile center along travel axis.
+			// Clamp forward edge cleanly without ever snapping backward if already past threshold.
 			if dx > 0 {
-				p.X = math.Min(nx, math.Floor(p.X)+0.65)
+				limit := float64(gx) + 0.66
+				if p.X <= limit {
+					p.X = math.Min(nx, limit)
+				}
 			} else if dx < 0 {
-				p.X = math.Max(nx, math.Floor(p.X)+0.35)
+				limit := float64(gx) + 0.34
+				if p.X >= limit {
+					p.X = math.Max(nx, limit)
+				}
 			}
 			if dy > 0 {
-				p.Y = math.Min(ny, math.Floor(p.Y)+0.65)
+				limit := float64(gy) + 0.66
+				if p.Y <= limit {
+					p.Y = math.Min(ny, limit)
+				}
 			} else if dy < 0 {
-				p.Y = math.Max(ny, math.Floor(p.Y)+0.35)
+				limit := float64(gy) + 0.34
+				if p.Y >= limit {
+					p.Y = math.Max(ny, limit)
+				}
 			}
 		}
 
@@ -1010,12 +1217,13 @@ func (e *RoomEngine) stepBubblesLocked() {
 			explode = append(explode, b)
 		}
 	}
+	var brokenThisTick [GridH][GridW]bool
 	for _, b := range explode {
-		e.detonateBubbleLocked(b)
+		e.detonateBubbleLocked(b, &brokenThisTick)
 	}
 }
 
-func (e *RoomEngine) detonateBubbleLocked(target *bubbleState) {
+func (e *RoomEngine) detonateBubbleLocked(target *bubbleState, brokenThisTick *[GridH][GridW]bool) {
 	// Ensure bubble is still active (guards recursive chain detonation).
 	idx := -1
 	for i, b := range e.bubbles {
@@ -1043,7 +1251,13 @@ func (e *RoomEngine) detonateBubbleLocked(target *bubbleState) {
 			e.addFlameLocked(gx, gy, target.OwnerID)
 			if e.grid[gy][gx] == tileCrate {
 				e.grid[gy][gx] = tileEmpty
+				if brokenThisTick != nil {
+					brokenThisTick[gy][gx] = true
+				}
 				e.maybeSpawnPickupLocked(gx, gy)
+				break
+			}
+			if brokenThisTick != nil && brokenThisTick[gy][gx] {
 				break
 			}
 			for _, other := range e.bubbles {
@@ -1056,11 +1270,18 @@ func (e *RoomEngine) detonateBubbleLocked(target *bubbleState) {
 
 	e.pushEvent("bubble_burst", target.OwnerID, fmt.Sprintf("%d,%d", target.GridX, target.GridY))
 	for _, cb := range chained {
-		e.detonateBubbleLocked(cb)
+		e.detonateBubbleLocked(cb, brokenThisTick)
 	}
 }
 
 func (e *RoomEngine) addFlameLocked(gx, gy int, ownerID string) {
+	// Deduplicate overlapping flames in the same tick so snapshots stay lean and triggers advance once.
+	for _, existing := range e.flames {
+		if existing.GridX == gx && existing.GridY == gy && existing.TTLSec >= FlameTTL-TickDt*0.5 {
+			existing.TTLSec = FlameTTL
+			return
+		}
+	}
 	e.flames = append(e.flames, &flameState{
 		GridX:   gx,
 		GridY:   gy,
@@ -1086,8 +1307,19 @@ func (e *RoomEngine) maybeSpawnPickupLocked(gx, gy int) {
 	if e.randFloat() > rate {
 		return
 	}
-	kinds := [4]string{"capacity", "power", "speed", "needle"}
-	kind := kinds[int(e.randFloat()*4)%4]
+	// Weighted drop table: keep needle rare (12%) while fueling core bubble/power/speed ramp.
+	r := e.randFloat()
+	kind := "capacity"
+	switch {
+	case r < 0.30:
+		kind = "capacity"
+	case r < 0.60:
+		kind = "power"
+	case r < 0.88:
+		kind = "speed"
+	default:
+		kind = "needle"
+	}
 	e.pickups = append(e.pickups, &pickupState{
 		ID:    e.allocID(),
 		GridX: gx,
@@ -1184,7 +1416,9 @@ func (e *RoomEngine) stepPickupsAndInteractionsLocked() {
 						e.pushEvent("mount_transform", p.UserID, p.MountSkinID)
 					}
 				case "needle":
-					p.Needles++
+					if p.Needles < MaxNeedles {
+						p.Needles++
+					}
 				}
 				p.Pickups++
 				e.pickups = append(e.pickups[:i], e.pickups[i+1:]...)
@@ -1211,6 +1445,9 @@ func (e *RoomEngine) stepPickupsAndInteractionsLocked() {
 					e.pushEvent("rescued", a.UserID, b.UserID)
 					if b.IsBot {
 						e.emitBotEmoteLocked(b, "thanks")
+					} else if a.IsBot {
+						e.emitBotEmoteLocked(a, "cheer")
+						e.emitBotCalloutLocked(a, "道友稳住，我来拉你一把！")
 					}
 					if (a.SwornPartnerID != "" && a.SwornPartnerID == b.UserID) || (b.SwornPartnerID != "" && b.SwornPartnerID == a.UserID) {
 						a.BondRescues++
@@ -1285,6 +1522,35 @@ func (e *RoomEngine) checkWinLocked() {
 	if e.Phase != "running" {
 		return
 	}
+	if e.Mode == "workshop_puzzle" {
+		cratesLeft := 0
+		for y := 1; y < GridH-1; y++ {
+			for x := 1; x < GridW-1; x++ {
+				if e.grid[y][x] == tileCrate {
+					cratesLeft++
+				}
+			}
+		}
+		if cratesLeft == 0 {
+			e.Phase = "finished"
+			e.WinnerTeam = 1
+			e.pushEvent("puzzle_cleared", "team1", "残局破阵成功")
+			return
+		}
+		alive := 0
+		for _, p := range e.players {
+			if p.State != "dead" {
+				alive++
+			}
+		}
+		outOfBubbles := e.BubbleLimit > 0 && e.BubblesRemaining <= 0 && len(e.bubbles) == 0 && len(e.flames) == 0
+		if alive == 0 || e.RemainingSec <= 0 || outOfBubbles {
+			e.Phase = "finished"
+			e.WinnerTeam = 0
+			e.pushEvent("puzzle_failed", "system", "残局未能在限定水泡内破阵")
+		}
+		return
+	}
 	if e.Mode == "coop_expedition" {
 		humanAlive := 0
 		for _, p := range e.players {
@@ -1352,6 +1618,11 @@ func (e *RoomEngine) checkWinLocked() {
 }
 
 func (e *RoomEngine) Snapshot(msgType string) protocol.SnapshotEnvelope {
+	return e.SnapshotWithOptions(msgType, true)
+}
+
+// SnapshotWithOptions omits static arena walls on periodic 10Hz ticks (except workshop_puzzle) to cut WS payload size ~45%.
+func (e *RoomEngine) SnapshotWithOptions(msgType string, includeStaticWalls bool) protocol.SnapshotEnvelope {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if msgType == "" {
@@ -1430,14 +1701,23 @@ func (e *RoomEngine) Snapshot(msgType string) protocol.SnapshotEnvelope {
 			Kind:  pk.Kind,
 		})
 	}
+	var walls []protocol.GridCoord
+	emitWalls := includeStaticWalls || e.Mode == "workshop_puzzle"
+	if emitWalls {
+		walls = make([]protocol.GridCoord, 0, 96)
+	}
 	crates := make([]protocol.CrateSnapshot, 0, 32)
-	for y := 1; y < GridH-1; y++ {
-		for x := 1; x < GridW-1; x++ {
-			if e.grid[y][x] == tileCrate {
+	for y := 0; y < GridH; y++ {
+		for x := 0; x < GridW; x++ {
+			if e.grid[y][x] == tileWall {
+				if emitWalls {
+					walls = append(walls, protocol.GridCoord{X: x, Y: y})
+				}
+			} else if e.grid[y][x] == tileCrate {
 				crates = append(crates, protocol.CrateSnapshot{
 					GridX:    x,
 					GridY:    y,
-					Pushable: e.Mode == "box_push",
+					Pushable: e.Mode == "box_push" || e.Mode == "workshop_puzzle",
 				})
 			}
 		}
@@ -1467,6 +1747,7 @@ func (e *RoomEngine) Snapshot(msgType string) protocol.SnapshotEnvelope {
 		minions = append(minions, protocol.MinionSnapshot{
 			ID:               m.ID,
 			Kind:             m.Kind,
+			Role:             m.Role,
 			HasSecondaryCoat: m.HasSecondaryCoat,
 			X:                math.Round(m.X*100) / 100,
 			Y:                math.Round(m.Y*100) / 100,
@@ -1487,7 +1768,11 @@ func (e *RoomEngine) Snapshot(msgType string) protocol.SnapshotEnvelope {
 		TeamResonanceSkin: e.TeamResonanceSkin,
 		GoldenDuelActive:  e.GoldenDuelActive,
 		PublicDuelTitle:   e.PublicDuelTitle,
+		BotDifficulty:     e.BotDifficulty,
 		FireworksCast:     e.FireworksCast,
+		PuzzleID:          e.PuzzleID,
+		WorkshopTileTheme: e.WorkshopTileTheme,
+		BubblesRemaining:  e.BubblesRemaining,
 		GridWidth:         GridW,
 		GridHeight:        GridH,
 		Phase:             e.Phase,
@@ -1500,18 +1785,25 @@ func (e *RoomEngine) Snapshot(msgType string) protocol.SnapshotEnvelope {
 		Bubbles:           bubbles,
 		Flames:            flames,
 		Pickups:           pickups,
+		Walls:             walls,
 		Crates:            crates,
 		Triggers:          triggers,
 		Buns:              buns,
 		Boss: protocol.BossSnapshot{
-			Active: e.boss.Active,
-			ID:     e.boss.ID,
-			Name:   e.boss.Name,
-			Phase:  e.boss.Phase,
-			X:      math.Round(e.boss.X*100) / 100,
-			Y:      math.Round(e.boss.Y*100) / 100,
-			HP:     e.boss.HP,
-			MaxHP:  e.boss.MaxHP,
+			Active:       e.boss.Active,
+			ID:           e.boss.ID,
+			Name:         e.boss.Name,
+			Phase:        e.boss.Phase,
+			X:            math.Round(e.boss.X*100) / 100,
+			Y:            math.Round(e.boss.Y*100) / 100,
+			HP:           e.boss.HP,
+			MaxHP:        e.boss.MaxHP,
+			Enraged:      e.boss.Enraged,
+			TelegraphSec: math.Round(e.boss.TelegraphSec*100) / 100,
+			PendingSkill: e.boss.PendingSkill,
+			SkillTargetX: e.boss.SkillTargetX,
+			SkillTargetY: e.boss.SkillTargetY,
+			Tactic:       e.boss.Tactic,
 		},
 		Minions: minions,
 		Events:  events,
@@ -1563,6 +1855,9 @@ func (e *RoomEngine) BuildSettlementOnce() (protocol.SettlementPayload, bool) {
 		MapID:               e.MapID,
 		Affix:               e.Affix,
 		ExpeditionChapter:   e.ExpeditionChapter,
+		PuzzleID:            e.PuzzleID,
+		PuzzleSpecRev:       e.PuzzleSpecRev,
+		IsAuthorVerify:      e.IsAuthorVerify,
 		WinnerTeam:          e.WinnerTeam,
 		DurationSec:         int(math.Ceil(e.ElapsedSec)),
 		TeamResonanceActive: e.TeamResonanceSkin != "",

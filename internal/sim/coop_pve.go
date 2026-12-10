@@ -51,6 +51,12 @@ func (e *RoomEngine) stepCoopMinionsLocked(field *[GridH][GridW]float64) {
 		}
 		nx := m.X + m.DirX*spd*TickDt
 		ny := m.Y + m.DirY*spd*TickDt
+		// Gently pull minion toward lane center on perpendicular axis so it turns corners smoothly.
+		if m.DirX != 0 {
+			ny = moveToward(m.Y, math.Floor(m.Y)+0.5, spd*0.65*TickDt)
+		} else if m.DirY != 0 {
+			nx = moveToward(m.X, math.Floor(m.X)+0.5, spd*0.65*TickDt)
+		}
 		gx, gy := int(math.Floor(nx)), int(math.Floor(ny))
 
 		blocked := !inBounds(gx, gy) || e.grid[gy][gx] != tileEmpty || e.hasBubbleAt(gx, gy)
@@ -182,6 +188,12 @@ func (e *RoomEngine) stepCoopBossLocked(field *[GridH][GridW]float64) {
 			return
 		}
 
+		// Brief post-skill recovery window so players get a clean counterattack opening.
+		if e.boss.PostSkillPause > 0 {
+			e.boss.PostSkillPause -= TickDt
+			return
+		}
+
 		// Adaptive movement: dodge player bomb lines when enraged or pressured instead of blindly patrolling.
 		e.moveBossTacticallyLocked(field)
 
@@ -287,8 +299,10 @@ func (e *RoomEngine) executeBossSkillLocked() {
 	e.boss.PendingSkill = ""
 	if e.boss.Enraged {
 		e.boss.AttackCD = 2.6
+		e.boss.PostSkillPause = 0.25
 	} else {
 		e.boss.AttackCD = 3.4
+		e.boss.PostSkillPause = 0.40
 	}
 
 	bx, by := int(math.Floor(e.boss.X)), int(math.Floor(e.boss.Y))
@@ -377,6 +391,9 @@ func (e *RoomEngine) onTriggerActivatedForBossLocked(actorID string, elementID i
 	e.boss.PhaseSec = 0.95
 	e.boss.StunImmunitySec = 6.0
 	e.pushEvent("boss_trigger_stun", actorID, fmt.Sprintf("element=%d", elementID))
+	if actor, ok := e.byUser[actorID]; ok && actor.IsBot {
+		e.emitBotCalloutLocked(actor, "机关破招成功，快趁僵直齐炸首领！")
+	}
 }
 
 func (e *RoomEngine) nearestAlivePlayerLocked(x, y float64) *playerState {

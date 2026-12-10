@@ -270,3 +270,156 @@ func TestDualAffixZeroP2WMountVisualBondRescueAndCoopReviveGuard(t *testing.T) {
 		t.Fatalf("expected ch2 boss clockwork_kiln_lord, got %+v", coop.boss)
 	}
 }
+
+func TestWorkshopPuzzleClearBubbleLimitAndWallsSnapshot(t *testing.T) {
+	eng := NewRoomEngine(protocol.CreateRoomReq{
+		RoomID:            "r_puz_1",
+		Mode:              "workshop_puzzle",
+		PuzzleID:          "puz_test_1",
+		PuzzleSpecRev:     1,
+		IsAuthorVerify:    true,
+		WorkshopTileTheme: "workshop_tile_wealth_temple",
+		BubbleLimit:       2,
+		CustomCrates:      []protocol.GridCoord{{X: 2, Y: 1}},
+		CustomWalls:       []protocol.GridCoord{{X: 4, Y: 2}},
+		Players:           []protocol.CreateRoomPlayer{{UserID: "u_author", HeroID: "guan_yu", TeamID: 1}},
+	})
+	snap := eng.Snapshot("snapshot")
+	if len(snap.Players) != 1 || len(snap.Walls) == 0 || len(snap.Crates) != 1 || snap.BubblesRemaining != 2 {
+		t.Fatalf("unexpected workshop snapshot: players=%d walls=%d crates=%d rem=%d",
+			len(snap.Players), len(snap.Walls), len(snap.Crates), snap.BubblesRemaining)
+	}
+	// Place bubble at (1,1), move south to (1,3) out of blast range (power=2), wait for detonation to clear crate at (2,1).
+	eng.ApplyCommand("u_author", protocol.ClientCommand{Cmd: "place_bubble", Seq: 1})
+	eng.ApplyCommand("u_author", protocol.ClientCommand{Cmd: "move", Dir: "S", Seq: 2})
+	finished := false
+	for i := 0; i < 70; i++ {
+		if eng.Step() {
+			finished = true
+			break
+		}
+	}
+	if !finished {
+		t.Fatalf("expected puzzle match to finish once all crates are cleared")
+	}
+	settle, ok := eng.BuildSettlementOnce()
+	if !ok || settle.WinnerTeam != 1 || settle.PuzzleID != "puz_test_1" || !settle.IsAuthorVerify || !settle.Players[0].Won {
+		t.Fatalf("unexpected workshop settlement: ok=%v payload=%+v", ok, settle)
+	}
+}
+
+func TestSymmetricArenaCratesAndWeightedPickups(t *testing.T) {
+	eng := NewRoomEngine(protocol.CreateRoomReq{
+		RoomID: "r_sym_check",
+		Mode:   "classic_pvp",
+		Players: []protocol.CreateRoomPlayer{
+			{UserID: "u1", HeroID: "guan_yu", TeamID: 1},
+			{UserID: "u2", HeroID: "zhao_yun", TeamID: 2},
+		},
+	})
+	for y := 0; y < GridH; y++ {
+		for x := 0; x < GridW; x++ {
+			if eng.grid[y][x] != eng.grid[GridH-1-y][GridW-1-x] {
+				t.Fatalf("180-deg symmetry violation at (%d,%d)=%v vs (%d,%d)=%v",
+					x, y, eng.grid[y][x], GridW-1-x, GridH-1-y, eng.grid[GridH-1-y][GridW-1-x])
+			}
+			if eng.grid[y][x] != eng.grid[y][GridW-1-x] {
+				t.Fatalf("horizontal quadrant symmetry violation at (%d,%d) vs (%d,%d)",
+					x, y, GridW-1-x, y)
+			}
+		}
+	}
+
+	// Verify weighted pickup distribution (needle kept ~12%, well below 22%) and MaxNeedles cap.
+	counts := map[string]int{}
+	eng.mu.Lock()
+	eng.Affix = "treasure_drop"
+	for i := 0; i < 600; i++ {
+		before := len(eng.pickups)
+		eng.maybeSpawnPickupLocked(1, 1)
+		if len(eng.pickups) > before {
+			pk := eng.pickups[len(eng.pickups)-1]
+			counts[pk.Kind]++
+		}
+	}
+	u1 := eng.byUser["u1"]
+	u1.X, u1.Y = 1.5, 1.5
+	for i := 0; i < 8; i++ {
+		eng.pickups = append(eng.pickups, &pickupState{ID: 5000 + i, GridX: 1, GridY: 1, Kind: "needle"})
+	}
+	eng.mu.Unlock()
+	eng.Step()
+	if u1.Needles != MaxNeedles {
+		t.Fatalf("expected Needles capped at %d, got %d", MaxNeedles, u1.Needles)
+	}
+	total := counts["capacity"] + counts["power"] + counts["speed"] + counts["needle"]
+	if total == 0 || float64(counts["needle"])/float64(total) > 0.22 {
+		t.Fatalf("expected needle drop rate <= 22%% (weighted ~12%%), got counts=%v", counts)
+	}
+}
+
+func TestBilateralCornerSlideInputBufferAndFlameDedup(t *testing.T) {
+	eng := NewRoomEngine(protocol.CreateRoomReq{
+		RoomID: "r_feel_check",
+		Mode:   "classic_pvp",
+		Players: []protocol.CreateRoomPlayer{
+			{UserID: "u1", HeroID: "guan_yu", TeamID: 1},
+			{UserID: "u2", HeroID: "zhao_yun", TeamID: 2},
+		},
+	})
+
+	// 1) Bilateral corner slide around pillar (2,2): player at (1.5, 2.08) moving East must slide up to lane y=1.5!
+	eng.mu.Lock()
+	u1 := eng.byUser["u1"]
+	eng.grid[1][2] = tileEmpty
+	u1.X, u1.Y = 1.5, 2.08
+	eng.mu.Unlock()
+	eng.ApplyCommand("u1", protocol.ClientCommand{Cmd: "move", Dir: "E", Seq: 1})
+	for i := 0; i < 6; i++ {
+		eng.Step()
+	}
+	if u1.Y >= 2.0 {
+		t.Fatalf("expected bilateral corner slide up around pillar (2,2) into y<2.0, got x=%.2f y=%.2f", u1.X, u1.Y)
+	}
+
+	// 2) Input buffer: place_bubble pressed right before max-bubble frees up should fire within 0.15s buffer.
+	eng.mu.Lock()
+	u1.X, u1.Y = 1.5, 1.5
+	u1.MoveDir = ""
+	u1.MaxBubbles = 1
+	eng.bubbles = []*bubbleState{{
+		ID: 99, OwnerID: "u1", GridX: 5, GridY: 5, X: 5.5, Y: 5.5, Power: 1, FuseSec: 0.08,
+	}}
+	eng.mu.Unlock()
+	eng.ApplyCommand("u1", protocol.ClientCommand{Cmd: "place_bubble", Seq: 2})
+	// Advance 3 ticks (0.15s): bubble 99 bursts at tick 2, buffered command fires at (1,1)!
+	for i := 0; i < 3; i++ {
+		eng.Step()
+	}
+	if !eng.hasBubbleAt(1, 1) {
+		t.Fatalf("expected buffered place_bubble at (1,1) to fire once slot freed")
+	}
+
+	// 3) Same-tick flame deduplication & trigger frame advancement once per tile.
+	eng.mu.Lock()
+	eng.flames = nil
+	eng.bubbles = []*bubbleState{
+		{ID: 101, OwnerID: "u1", GridX: 7, GridY: 3, Power: 2, FuseSec: 0.02},
+		{ID: 102, OwnerID: "u2", GridX: 6, GridY: 3, Power: 2, FuseSec: 0.02},
+	}
+	eng.triggers[0].Frame = 0
+	eng.mu.Unlock()
+	eng.Step()
+	overlap := 0
+	for _, f := range eng.flames {
+		if f.GridX == 7 && f.GridY == 3 {
+			overlap++
+		}
+	}
+	if overlap != 1 {
+		t.Fatalf("expected overlapping flames on (7,3) deduplicated to 1 entry, got %d", overlap)
+	}
+	if eng.triggers[0].Frame != 1 {
+		t.Fatalf("expected trigger (7,3) frame to advance exactly once per tick, got %d", eng.triggers[0].Frame)
+	}
+}

@@ -17,13 +17,88 @@ import (
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/ws"
 )
 
+type clientSession struct {
+	conn   *ws.Conn
+	sendCh chan []byte
+	done   chan struct{}
+}
+
+func newClientSession(conn *ws.Conn) *clientSession {
+	cs := &clientSession{
+		conn:   conn,
+		sendCh: make(chan []byte, 4),
+		done:   make(chan struct{}),
+	}
+	go cs.writePump()
+	return cs
+}
+
+func (cs *clientSession) writePump() {
+	defer func() { _ = cs.conn.Close() }()
+	for {
+		select {
+		case <-cs.done:
+			return
+		case msg, ok := <-cs.sendCh:
+			if !ok {
+				return
+			}
+			if err := cs.conn.WriteText(msg); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// enqueueLatest pushes a frame without blocking the 20Hz simulation loop; slow consumers drop stale snapshots.
+func (cs *clientSession) enqueueLatest(data []byte, critical bool) {
+	if critical {
+		select {
+		case cs.sendCh <- data:
+			return
+		default:
+			select {
+			case <-cs.sendCh:
+			default:
+			}
+			select {
+			case cs.sendCh <- data:
+			default:
+			}
+		}
+		return
+	}
+	select {
+	case cs.sendCh <- data:
+	default:
+		select {
+		case <-cs.sendCh:
+		default:
+		}
+		select {
+		case cs.sendCh <- data:
+		default:
+		}
+	}
+}
+
+func (cs *clientSession) close() {
+	select {
+	case <-cs.done:
+	default:
+		close(cs.done)
+	}
+	_ = cs.conn.Close()
+}
+
 type roomSession struct {
 	engine      *sim.RoomEngine
 	mu          sync.Mutex
-	conns       map[string]*ws.Conn
+	conns       map[string]*clientSession
 	stopCh      chan struct{}
 	stopOnce    sync.Once
 	lastActive  time.Time
+	finishedAt  time.Time
 	settledOnce sync.Once
 	llmInFlight atomic.Bool
 	lastLLMCall time.Time
@@ -155,7 +230,7 @@ func (s *BattleServer) handleCreateRoom(w http.ResponseWriter, r *http.Request) 
 	eng := sim.NewRoomEngine(req)
 	rs := &roomSession{
 		engine:     eng,
-		conns:      make(map[string]*ws.Conn),
+		conns:      make(map[string]*clientSession),
 		stopCh:     make(chan struct{}),
 		lastActive: time.Now(),
 	}
@@ -206,28 +281,30 @@ func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cs := newClientSession(conn)
+
 	// Support clean reconnect by closing previous socket for same user if present.
 	rs.mu.Lock()
 	if prev, exists := rs.conns[claims.UserID]; exists && prev != nil {
-		_ = prev.Close()
+		prev.close()
 	}
-	rs.conns[claims.UserID] = conn
+	rs.conns[claims.UserID] = cs
 	rs.lastActive = time.Now()
 	rs.mu.Unlock()
 
 	// Send immediate snapshot on join/reconnect.
 	if raw, err := json.Marshal(rs.engine.Snapshot("snapshot")); err == nil {
-		_ = conn.WriteText(raw)
+		cs.enqueueLatest(raw, true)
 	}
 
 	defer func() {
 		rs.mu.Lock()
-		if rs.conns[claims.UserID] == conn {
+		if rs.conns[claims.UserID] == cs {
 			delete(rs.conns, claims.UserID)
 			rs.engine.SetConnected(claims.UserID, false)
 		}
 		rs.mu.Unlock()
-		_ = conn.Close()
+		cs.close()
 	}()
 
 	for {
@@ -244,7 +321,7 @@ func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		rs.mu.Unlock()
 		if cmd.Cmd == "ping" {
 			if raw, err := json.Marshal(rs.engine.Snapshot("pong")); err == nil {
-				_ = conn.WriteText(raw)
+				cs.enqueueLatest(raw, false)
 			}
 			continue
 		}
@@ -265,6 +342,9 @@ func (s *BattleServer) runRoomLoop(rs *roomSession) {
 		case <-ticker.C:
 			finished := rs.engine.Step()
 			if finished {
+				rs.mu.Lock()
+				rs.finishedAt = time.Now()
+				rs.mu.Unlock()
 				s.broadcast(rs, "match_over")
 				s.sendSettlementAsync(rs)
 				return
@@ -310,18 +390,20 @@ func (s *BattleServer) maybeDispatchSlowBrain(ctx context.Context, rs *roomSessi
 }
 
 func (s *BattleServer) broadcast(rs *roomSession, msgType string) {
-	raw, err := json.Marshal(rs.engine.Snapshot(msgType))
+	includeWalls := msgType != "snapshot"
+	raw, err := json.Marshal(rs.engine.SnapshotWithOptions(msgType, includeWalls))
 	if err != nil {
 		return
 	}
+	critical := msgType == "match_over"
 	rs.mu.Lock()
-	conns := make([]*ws.Conn, 0, len(rs.conns))
+	sessions := make([]*clientSession, 0, len(rs.conns))
 	for _, c := range rs.conns {
-		conns = append(conns, c)
+		sessions = append(sessions, c)
 	}
 	rs.mu.Unlock()
-	for _, c := range conns {
-		_ = c.WriteText(raw)
+	for _, c := range sessions {
+		c.enqueueLatest(raw, critical)
 	}
 }
 
@@ -370,9 +452,20 @@ func (s *BattleServer) gcLoop() {
 		s.mu.Lock()
 		for id, rs := range s.rooms {
 			rs.mu.Lock()
-			idle := len(rs.conns) == 0 && now.Sub(rs.lastActive) > 5*time.Minute
+			emptyIdle := len(rs.conns) == 0 && now.Sub(rs.lastActive) > 5*time.Minute
+			finishedStale := !rs.finishedAt.IsZero() && now.Sub(rs.finishedAt) > 30*time.Second
+			var toClose []*clientSession
+			if finishedStale {
+				for uid, cs := range rs.conns {
+					toClose = append(toClose, cs)
+					delete(rs.conns, uid)
+				}
+			}
 			rs.mu.Unlock()
-			if idle {
+			for _, cs := range toClose {
+				cs.close()
+			}
+			if emptyIdle || finishedStale {
 				rs.closeStop()
 				delete(s.rooms, id)
 			}

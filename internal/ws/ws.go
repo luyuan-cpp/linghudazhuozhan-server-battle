@@ -62,13 +62,17 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 	return &Conn{netConn: nc, br: rw.Reader}, nil
 }
 
-// ReadText reads the next text message, automatically replying to ping frames.
+// ReadText reads the next complete text message (handling RFC 6455 fragmented frames),
+// automatically replying to ping frames.
 func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
+	var assembled []byte
+	inFragment := false
 	for {
 		hdr := make([]byte, 2)
 		if _, err := io.ReadFull(c.br, hdr); err != nil {
 			return nil, err
 		}
+		fin := (hdr[0] & 0x80) != 0
 		opcode := hdr[0] & 0x0f
 		masked := (hdr[1] & 0x80) != 0
 		length := int64(hdr[1] & 0x7f)
@@ -86,7 +90,7 @@ func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
 			}
 			length = int64(binary.BigEndian.Uint64(ext))
 		}
-		if length < 0 || length > maxBytes {
+		if length < 0 || length > maxBytes || int64(len(assembled))+length > maxBytes {
 			return nil, errors.New("websocket frame too large")
 		}
 		var maskKey [4]byte
@@ -108,11 +112,23 @@ func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
 		}
 		switch opcode {
 		case 0x1: // text
-			return payload, nil
+			if fin && !inFragment {
+				return payload, nil
+			}
+			assembled = append(assembled[:0], payload...)
+			inFragment = true
+		case 0x0: // continuation
+			if !inFragment {
+				continue
+			}
+			assembled = append(assembled, payload...)
+			if fin {
+				return assembled, nil
+			}
 		case 0x8: // close
 			_ = c.Close()
 			return nil, io.EOF
-		case 0x9: // ping
+		case 0x9: // ping (RFC 6455 allows control frames between fragments)
 			_ = c.writeFrame(0xA, payload)
 		case 0xA: // pong
 			continue

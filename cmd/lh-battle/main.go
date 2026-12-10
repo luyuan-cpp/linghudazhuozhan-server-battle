@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/server"
 )
@@ -29,7 +30,13 @@ func main() {
 	srv := server.NewBattleServer(secret)
 	llmEnabled, llmModel := srv.DirectorEnabled()
 	log.Printf("[lh-battle] listening on %s (env=%s, llm_slow_brain=%v, model=%q)", addr, env, llmEnabled, llmModel)
-	if err := http.ListenAndServe(addr, srv.Handler()); err != nil {
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

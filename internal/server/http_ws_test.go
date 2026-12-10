@@ -134,3 +134,26 @@ func TestCORSAndCreateRoomSignatureGuard(t *testing.T) {
 		t.Fatalf("ticket verification failed: err=%v claims=%+v", err, claims)
 	}
 }
+
+func TestNonBlockingBroadcastDropsStaleFramesForSlowConsumer(t *testing.T) {
+	cs := &clientSession{
+		sendCh: make(chan []byte, 4),
+		done:   make(chan struct{}),
+	}
+	defer close(cs.done)
+	for i := 0; i < 10; i++ {
+		cs.enqueueLatest([]byte{byte('0' + i)}, false)
+	}
+	if len(cs.sendCh) != 4 {
+		t.Fatalf("expected bounded queue size 4, got %d", len(cs.sendCh))
+	}
+	// Latest frame ('9') must be retained and enqueueLatest must never block.
+	var last byte
+	for len(cs.sendCh) > 0 {
+		b := <-cs.sendCh
+		last = b[0]
+	}
+	if last != '9' {
+		t.Fatalf("expected latest frame '9' preserved, got %q", last)
+	}
+}
