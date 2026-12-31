@@ -1,0 +1,10 @@
+{
+  "providers": [
+    {"endpoint":"http://127.0.0.1:11434/v1/chat/completions","model":"auto","prefer":["qwen2.5:3b"]},
+    {"endpoint":"https://openrouter.ai/api/v1/chat/completions","model":"auto","keyEnv":"LH_AI_OPENROUTER_KEY"},
+    {"endpoint":"https://api.groq.com/openai/v1/chat/completions","model":"auto","keyEnv":"LH_AI_GROQ_KEY"},
+    {"endpoint":"https://api.cerebras.ai/v1/chat/completions","model":"auto","keyEnv":"LH_AI_CEREBRAS_KEY"},
+    {"endpoint":"https://api.siliconflow.cn/v1/chat/completions","model":"auto","keyEnv":"LH_AI_SILICONFLOW_KEY"},
+    {"endpoint":"https://open.bigmodel.cn/api/paas/v4/chat/completions","model":"auto","keyEnv":"LH_AI_GLM_KEY"}
+  ]
+}

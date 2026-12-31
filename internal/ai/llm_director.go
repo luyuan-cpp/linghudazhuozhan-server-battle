@@ -17,10 +17,9 @@ import (
 )
 
 // LLMConfig configures the optional asynchronous "slow-brain" tactical director.
-// Compatible with any OpenAI-format Chat Completions endpoint (free local Ollama,
-// Gemini free tier, Zhipu GLM-4-Flash, Groq, SiliconFlow, OpenRouter :free, etc.).
-// When Endpoint or Model is empty, the director stays disabled and the 20Hz fast-brain runs standalone.
+// The optional registry is evaluated only inside the asynchronous director worker.
 type LLMConfig struct {
+	Registry    string
 	Endpoint    string
 	Model       string
 	APIKey      string
@@ -55,6 +54,7 @@ func LoadConfigFromEnv() LLMConfig {
 	}
 
 	return LLMConfig{
+		Registry:    strings.TrimSpace(os.Getenv("LH_AI_LLM_REGISTRY")),
 		Endpoint:    strings.TrimSpace(os.Getenv("LH_AI_LLM_ENDPOINT")),
 		Model:       strings.TrimSpace(os.Getenv("LH_AI_LLM_MODEL")),
 		APIKey:      strings.TrimSpace(os.Getenv("LH_AI_LLM_API_KEY")),
@@ -66,6 +66,7 @@ func LoadConfigFromEnv() LLMConfig {
 
 type Director struct {
 	cfg    LLMConfig
+	pool   providerPool
 	client *http.Client
 
 	mu           sync.Mutex
@@ -86,18 +87,22 @@ func NewDirector(cfg LLMConfig) *Director {
 	return &Director{
 		cfg: cfg,
 		client: &http.Client{
-			Timeout: cfg.Timeout,
+			Timeout:       cfg.Timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 }
 
 func (d *Director) Enabled() bool {
-	return d != nil && d.cfg.Endpoint != "" && d.cfg.Model != ""
+	return d != nil && (d.cfg.Registry != "" || allowedDirect(d.cfg.Endpoint, d.cfg.Model))
 }
 
 func (d *Director) Model() string {
 	if d == nil {
 		return ""
+	}
+	if d.cfg.Registry != "" {
+		return d.pool.model()
 	}
 	return d.cfg.Model
 }
@@ -168,13 +173,23 @@ func (d *Director) Advise(ctx context.Context, digest sim.TacticalDigest) (sim.T
 		return sim.TacticalDirective{}, errors.New("llm director circuit open")
 	}
 
+	digest.RoomID = "" // Room identifiers never leave the server.
+	if d.cfg.Registry != "" {
+		return d.adviseFromPool(ctx, digest)
+	}
+	dir, err := d.query(ctx, digest, d.cfg.Endpoint, d.cfg.Model, d.cfg.APIKey)
+	d.recordResult(err == nil, time.Now())
+	return dir, err
+}
+
+func (d *Director) query(ctx context.Context, digest sim.TacticalDigest, endpoint, model, key string) (sim.TacticalDirective, error) {
 	digestRaw, err := json.Marshal(digest)
 	if err != nil {
 		return sim.TacticalDirective{}, err
 	}
 
 	reqBody, err := json.Marshal(chatReq{
-		Model:       d.cfg.Model,
+		Model:       model,
 		Temperature: 0.6,
 		MaxTokens:   140,
 		Messages: []chatMessage{
@@ -189,26 +204,23 @@ func (d *Director) Advise(ctx context.Context, digest sim.TacticalDigest) (sim.T
 	reqCtx, cancel := context.WithTimeout(ctx, d.cfg.Timeout)
 	defer cancel()
 
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, d.cfg.Endpoint, bytes.NewReader(reqBody))
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
-		d.recordResult(false, time.Now())
 		return sim.TacticalDirective{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if d.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+d.cfg.APIKey)
+	if key != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
 
 	resp, err := d.client.Do(httpReq)
 	if err != nil {
-		d.recordResult(false, time.Now())
 		return sim.TacticalDirective{}, err
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
 	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		d.recordResult(false, time.Now())
 		if err != nil {
 			return sim.TacticalDirective{}, err
 		}
@@ -217,16 +229,13 @@ func (d *Director) Advise(ctx context.Context, digest sim.TacticalDigest) (sim.T
 
 	var parsed chatResp
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
-		d.recordResult(false, time.Now())
 		return sim.TacticalDirective{}, errors.New("invalid llm chat response")
 	}
 
 	dir, err := ParseDirective(parsed.Choices[0].Message.Content)
 	if err != nil {
-		d.recordResult(false, time.Now())
 		return sim.TacticalDirective{}, err
 	}
-	d.recordResult(true, time.Now())
 	return dir, nil
 }
 
@@ -234,9 +243,12 @@ func (d *Director) Advise(ctx context.Context, digest sim.TacticalDigest) (sim.T
 // (stripping optional <think>...</think> blocks or markdown ```json fences).
 func ParseDirective(content string) (sim.TacticalDirective, error) {
 	cleaned := strings.TrimSpace(content)
-	if start := strings.Index(cleaned, "<think>"); start >= 0 {
+	for strings.Contains(cleaned, "<think>") {
+		start := strings.Index(cleaned, "<think>")
 		if end := strings.Index(cleaned[start:], "</think>"); end >= 0 {
 			cleaned = strings.TrimSpace(cleaned[:start] + cleaned[start+end+len("</think>"):])
+		} else {
+			return sim.TacticalDirective{}, errors.New("unfinished reasoning block")
 		}
 	}
 	cleaned = strings.TrimPrefix(cleaned, "```json")
