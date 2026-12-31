@@ -64,7 +64,7 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 
 // ReadText reads the next complete text message (handling RFC 6455 fragmented frames),
 // automatically replying to ping frames.
-func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
+func (c *Conn) ReadText(maxBytes int64, allowFrame func() bool) ([]byte, error) {
 	var assembled []byte
 	inFragment := false
 	for {
@@ -72,10 +72,16 @@ func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
 		if _, err := io.ReadFull(c.br, hdr); err != nil {
 			return nil, err
 		}
+		if !allowFrame() {
+			return nil, errors.New("frame rate exceeded")
+		}
 		fin := (hdr[0] & 0x80) != 0
 		opcode := hdr[0] & 0x0f
 		masked := (hdr[1] & 0x80) != 0
 		length := int64(hdr[1] & 0x7f)
+		if !masked || hdr[0]&0x70 != 0 || (opcode >= 8 && (!fin || length > 125)) {
+			return nil, errors.New("invalid websocket frame")
+		}
 		switch length {
 		case 126:
 			ext := make([]byte, 2)
@@ -90,7 +96,7 @@ func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
 			}
 			length = int64(binary.BigEndian.Uint64(ext))
 		}
-		if length < 0 || length > maxBytes || int64(len(assembled))+length > maxBytes {
+		if length < 0 || length > maxBytes || (opcode < 8 && int64(len(assembled))+length > maxBytes) {
 			return nil, errors.New("websocket frame too large")
 		}
 		var maskKey [4]byte
@@ -112,14 +118,17 @@ func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
 		}
 		switch opcode {
 		case 0x1: // text
-			if fin && !inFragment {
+			if inFragment {
+				return nil, errors.New("nested fragments")
+			}
+			if fin {
 				return payload, nil
 			}
 			assembled = append(assembled[:0], payload...)
 			inFragment = true
 		case 0x0: // continuation
 			if !inFragment {
-				continue
+				return nil, errors.New("unexpected continuation")
 			}
 			assembled = append(assembled, payload...)
 			if fin {
@@ -133,7 +142,7 @@ func (c *Conn) ReadText(maxBytes int64) ([]byte, error) {
 		case 0xA: // pong
 			continue
 		default:
-			continue
+			return nil, errors.New("unsupported frame type")
 		}
 	}
 }

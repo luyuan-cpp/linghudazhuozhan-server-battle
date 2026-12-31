@@ -13,6 +13,7 @@ import (
 
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/ai"
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/protocol"
+	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/quota"
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/sim"
 	"github.com/luyuan-cpp/linghudazhuozhan-server-battle/internal/ws"
 )
@@ -21,6 +22,7 @@ type clientSession struct {
 	conn   *ws.Conn
 	sendCh chan []byte
 	done   chan struct{}
+	once   sync.Once
 }
 
 func newClientSession(conn *ws.Conn) *clientSession {
@@ -83,11 +85,7 @@ func (cs *clientSession) enqueueLatest(data []byte, critical bool) {
 }
 
 func (cs *clientSession) close() {
-	select {
-	case <-cs.done:
-	default:
-		close(cs.done)
-	}
+	cs.once.Do(func() { close(cs.done) })
 	_ = cs.conn.Close()
 }
 
@@ -110,6 +108,7 @@ func (rs *roomSession) closeStop() {
 
 // BattleServer hosts internal room creation + WebSocket real-time battles + signed settlement callback.
 type BattleServer struct {
+	limits     quota.Table
 	secret     string
 	httpClient *http.Client
 	director   *ai.Director
@@ -198,7 +197,7 @@ func (s *BattleServer) handleCreateRoom(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.CreateRoomResp{OK: false, Message: "method not allowed"})
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.CreateRoomResp{OK: false, Message: "read body failed"})
 		return
@@ -208,7 +207,7 @@ func (s *BattleServer) handleCreateRoom(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req protocol.CreateRoomReq
-	if err := json.Unmarshal(body, &req); err != nil || req.RoomID == "" || len(req.Players) == 0 {
+	if err := json.Unmarshal(body, &req); err != nil || req.RoomID == "" || len(req.Players) == 0 || len(req.Players) > 4 {
 		writeJSON(w, http.StatusBadRequest, protocol.CreateRoomResp{OK: false, Message: "invalid create room request"})
 		return
 	}
@@ -251,6 +250,13 @@ func (s *BattleServer) handleCreateRoom(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	ip := quota.IP(r)
+	if !s.limits.Take("open/"+ip, time.Now(), 4, 24, 16) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "connection limit reached", http.StatusTooManyRequests)
+		return
+	}
+	defer s.limits.Release("open/"+ip)
 	token := r.URL.Query().Get("ticket")
 	claims, err := protocol.VerifyTicket(s.secret, token, time.Now())
 	if err != nil {
@@ -270,28 +276,31 @@ func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "room not found", http.StatusNotFound)
 		return
 	}
-	if !rs.engine.SetConnected(claims.UserID, true) {
-		http.Error(w, "player not in room", http.StatusForbidden)
+	if !s.limits.Take("rejoin/"+claims.UserID, time.Now(), 2, 8, 0) {
+		http.Error(w, "reconnect limit reached", http.StatusTooManyRequests)
 		return
 	}
-
 	conn, err := ws.Upgrade(w, r)
 	if err != nil {
-		rs.engine.SetConnected(claims.UserID, false)
 		return
 	}
 
-	cs := newClientSession(conn)
-
-	// Support clean reconnect by closing previous socket for same user if present.
 	rs.mu.Lock()
-	if prev, exists := rs.conns[claims.UserID]; exists && prev != nil {
-		prev.close()
+	if !rs.engine.SetConnected(claims.UserID, true) {
+		rs.mu.Unlock()
+		_ = conn.Close()
+		return
 	}
+	cs := newClientSession(conn)
+	prev := rs.conns[claims.UserID]
 	rs.conns[claims.UserID] = cs
 	rs.lastActive = time.Now()
 	rs.mu.Unlock()
 
+	// Never wait for socket I/O while the broadcast loop needs the room lock.
+	if prev != nil {
+		prev.close()
+	}
 	// Send immediate snapshot on join/reconnect.
 	if raw, err := json.Marshal(rs.engine.Snapshot("snapshot")); err == nil {
 		cs.enqueueLatest(raw, true)
@@ -307,8 +316,13 @@ func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		cs.close()
 	}()
 
+	allowFrame := func() bool {
+		now := time.Now()
+		return s.limits.Take("frames/"+ip, now, 800, 1600, 0) &&
+			s.limits.Take("commands/"+claims.UserID, now, 60, 120, 0)
+	}
 	for {
-		msg, err := conn.ReadText(64 * 1024)
+		msg, err := conn.ReadText(4096, allowFrame)
 		if err != nil {
 			return
 		}
@@ -317,6 +331,10 @@ func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rs.mu.Lock()
+		if rs.conns[claims.UserID] != cs {
+			rs.mu.Unlock()
+			return
+		}
 		rs.lastActive = time.Now()
 		rs.mu.Unlock()
 		if cmd.Cmd == "ping" {
