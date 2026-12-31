@@ -73,7 +73,7 @@ func TestOfflineCoachYieldsToRecentLLMDirective(t *testing.T) {
 		}
 	}
 	eng.ElapsedSec = 14.0
-	eng.lastLLMDirectiveAt = 10.0 // LLM directive arrived 4s ago -> coach must yield
+	eng.Tick = 14 * TickRateHz // The directive is still within its lifetime.
 	eng.humanCenterTicks = 60
 	eng.humanEdgeTicks = 5
 	eng.maybeLocalHabitAdaptationLocked()

@@ -385,7 +385,9 @@ func (s *BattleServer) maybeDispatchSlowBrain(ctx context.Context, rs *roomSessi
 		if err != nil {
 			return
 		}
-		rs.engine.ApplyTacticalDirective(dir)
+		if ctx.Err() == nil {
+			rs.engine.ApplyIfCurrent(digest, dir)
+		}
 	}()
 }
 

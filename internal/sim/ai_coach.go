@@ -52,7 +52,7 @@ func (e *RoomEngine) maybeLocalHabitAdaptationLocked() {
 	}
 	e.localAdaptCD = e.ElapsedSec + 12.0
 	// Yield to external free-LLM slow brain when it recently issued a directive.
-	if e.lastLLMDirectiveAt > 0 && e.ElapsedSec-e.lastLLMDirectiveAt < 18.0 {
+	if e.tactical != nil {
 		return
 	}
 	style := e.classifyHumanStyleLocked()

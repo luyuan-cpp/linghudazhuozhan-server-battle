@@ -227,7 +227,7 @@ type RoomEngine struct {
 	humanCenterTicks   int
 	humanEdgeTicks     int
 	localAdaptCD       float64
-	lastLLMDirectiveAt float64
+	tactical           *tacticalOverride
 	llmCalloutCD       float64
 }
 
@@ -988,6 +988,7 @@ func (e *RoomEngine) Step() bool {
 		e.RemainingSec = 0
 	}
 
+	e.expireTacticsLocked()
 	e.stepBotsLocked()
 	e.stepPlayersLocked()
 	e.stepBubblesLocked()

@@ -102,6 +102,7 @@ func (e *RoomEngine) botProfileLocked() botDifficultyProfile {
 }
 
 type TacticalDigest struct {
+	guard           tacticalGuard // server-only, excluded from JSON
 	RoomID          string   `json:"room_id"`
 	Mode            string   `json:"mode"`
 	BotDifficulty   string   `json:"bot_difficulty"`
@@ -1290,6 +1291,7 @@ func (e *RoomEngine) BuildTacticalDigest() TacticalDigest {
 	}
 
 	return TacticalDigest{
+		guard:           e.captureGuardLocked(),
 		RoomID:          e.RoomID,
 		Mode:            e.Mode,
 		BotDifficulty:   e.BotDifficulty,
@@ -1315,9 +1317,15 @@ func (e *RoomEngine) BuildTacticalDigest() TacticalDigest {
 func (e *RoomEngine) ApplyTacticalDirective(dir TacticalDirective) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.applyTacticsLocked(e.captureGuardLocked(), dir)
+}
+
+func (e *RoomEngine) applyTacticsLocked(g tacticalGuard, dir TacticalDirective) bool {
 	if e.Phase != "running" {
 		return false
 	}
+	e.clearTacticsLocked()
+	saved := &tacticalOverride{guard: g, bossTactic: e.boss.Tactic}
 	applied := false
 	clamp01 := func(v, fallback float64) float64 {
 		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
@@ -1336,6 +1344,7 @@ func (e *RoomEngine) ApplyTacticalDirective(dir TacticalDirective) bool {
 		if !p.IsBot || p.State == "dead" {
 			continue
 		}
+		saved.bots = append(saved.bots, savedStrategy{p, p.BotPersona, p.BotAggression, p.BotFarmBias, p.BotTrapBias, p.BotRescueBias})
 		applied = true
 		switch dir.Persona {
 		case personaRusher, personaFarmer, personaTrickster, personaPartner:
@@ -1364,7 +1373,7 @@ func (e *RoomEngine) ApplyTacticalDirective(dir TacticalDirective) bool {
 		}
 	}
 	if applied {
-		e.lastLLMDirectiveAt = e.ElapsedSec
+		e.tactical = saved
 	}
 	return applied
 }
