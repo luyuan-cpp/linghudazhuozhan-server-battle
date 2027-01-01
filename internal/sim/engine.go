@@ -55,6 +55,7 @@ type playerState struct {
 	MoveDir           string
 	Facing            string
 	State             string // alive, trapped, dead
+	ShieldUntil       int
 	TrappedSec        float64
 	RespawnSec        float64
 	Speed             float64
@@ -176,6 +177,8 @@ type minionState struct {
 
 // RoomEngine is a self-contained deterministic 20Hz authoritative match simulation.
 type RoomEngine struct {
+	squad             bool
+	powers            [3]teamPower
 	mu                sync.Mutex
 	RoomID            string
 	Mode              string
@@ -289,6 +292,7 @@ func NewRoomEngine(req protocol.CreateRoomReq) *RoomEngine {
 	e.initGrid(req.CustomCrates, req.CustomWalls)
 	e.initPlayers(req.Players)
 	e.initModeEntities()
+	e.squad = e.isSquadLocked()
 	return e
 }
 
@@ -725,6 +729,7 @@ func (e *RoomEngine) SetConnected(userID string, connected bool) bool {
 	}
 	p.Connected = connected
 	if !connected {
+		e.cancelCallLocked(p)
 		p.MoveDir = ""
 	}
 	return true
@@ -740,6 +745,9 @@ func (e *RoomEngine) ApplyCommand(userID string, cmd protocol.ClientCommand) boo
 	if !ok {
 		return false
 	}
+	if (cmd.Cmd == "rescue" || cmd.Cmd == "combo") && (!e.squad || cmd.Seq <= p.LastSeq || !p.Connected || p.State != "alive") {
+		return false
+	}
 	if cmd.Seq > 0 && cmd.Seq < p.LastSeq {
 		return false
 	}
@@ -747,6 +755,8 @@ func (e *RoomEngine) ApplyCommand(userID string, cmd protocol.ClientCommand) boo
 		p.LastSeq = cmd.Seq
 	}
 	switch cmd.Cmd {
+	case "rescue", "combo":
+		return e.squadActionLocked(p, cmd.Cmd)
 	case "move":
 		if p.State == "alive" && isCardinal(cmd.Dir) {
 			p.MoveDir = cmd.Dir
@@ -824,6 +834,7 @@ func (e *RoomEngine) ApplyCommand(userID string, cmd protocol.ClientCommand) boo
 			e.pushEvent("coop_revive", p.UserID, "合作探险单局唯一自愿续命")
 		}
 	case "resign":
+		e.cancelCallLocked(p)
 		p.State = "dead"
 		p.MoveDir = ""
 		e.pushEvent("resign", p.UserID, "主动退场")
@@ -1334,7 +1345,8 @@ func (e *RoomEngine) stepFlamesLocked() {
 	for _, f := range e.flames {
 		// Check player hits
 		for _, p := range e.players {
-			if p.State == "alive" && int(math.Floor(p.X)) == f.GridX && int(math.Floor(p.Y)) == f.GridY {
+			if p.State == "alive" && e.Tick > p.ShieldUntil && int(math.Floor(p.X)) == f.GridX && int(math.Floor(p.Y)) == f.GridY {
+				e.cancelCallLocked(p)
 				p.State = "trapped"
 				p.TrappedSec = TrappedTTL
 				p.MoveDir = ""
@@ -1439,21 +1451,7 @@ func (e *RoomEngine) stepPickupsAndInteractionsLocked() {
 			}
 			if math.Hypot(a.X-b.X, a.Y-b.Y) <= 0.72 {
 				if a.TeamID == b.TeamID {
-					b.State = "alive"
-					b.TrappedSec = 0
-					b.BotNeedleDelay = 0
-					a.Rescues++
-					e.pushEvent("rescued", a.UserID, b.UserID)
-					if b.IsBot {
-						e.emitBotEmoteLocked(b, "thanks")
-					} else if a.IsBot {
-						e.emitBotEmoteLocked(a, "cheer")
-						e.emitBotCalloutLocked(a, "道友稳住，我来拉你一把！")
-					}
-					if (a.SwornPartnerID != "" && a.SwornPartnerID == b.UserID) || (b.SwornPartnerID != "" && b.SwornPartnerID == a.UserID) {
-						a.BondRescues++
-						e.pushEvent("bond_rescue", a.UserID, b.UserID)
-					}
+					e.rescueLocked(a, b)
 				} else {
 					b.State = "dead"
 					b.TrappedSec = 0
@@ -1635,7 +1633,12 @@ func (e *RoomEngine) SnapshotWithOptions(msgType string, includeStaticWalls bool
 
 	players := make([]protocol.PlayerSnapshot, 0, len(e.players))
 	for _, p := range e.players {
+		ready, used, ticks := e.powerStatusLocked(p)
 		players = append(players, protocol.PlayerSnapshot{
+			ComboReady:        ready,
+			ComboUsed:         used,
+			ComboTicks:        ticks,
+			ShieldTicks:       max(0, p.ShieldUntil-e.Tick),
 			UserID:            p.UserID,
 			Nickname:          p.Nickname,
 			HeroID:            p.HeroID,

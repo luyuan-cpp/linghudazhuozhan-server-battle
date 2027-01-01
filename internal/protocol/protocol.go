@@ -101,6 +101,10 @@ type PlayerSnapshot struct {
 	Y                 float64 `json:"y"`
 	Facing            string  `json:"facing"`
 	State             string  `json:"state"` // alive, trapped, dead
+	ShieldTicks       int     `json:"shield_ticks,omitempty"`
+	ComboTicks        int     `json:"combo_ticks,omitempty"`
+	ComboReady        bool    `json:"combo_ready,omitempty"`
+	ComboUsed         bool    `json:"combo_used,omitempty"`
 	TrappedSec        float64 `json:"trapped_sec"`
 	Speed             float64 `json:"speed"`
 	MaxBubbles        int     `json:"max_bubbles"`
