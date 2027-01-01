@@ -8,8 +8,7 @@ import (
 	"time"
 )
 
-// Opt-in acceptance fixture for two independent live clients. The harness owns the
-// marker and removes it after both peers have seen the final frame.
+// Loopback acceptance fixture. Only the test process can request a transport drop.
 func TestLiveParty(t *testing.T) {
 	marker := os.Getenv("LH_PARTY_TEST_MARKER")
 	if marker == "" {
@@ -29,23 +28,45 @@ func TestLiveParty(t *testing.T) {
 	defer srv.Close()
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(listener) }()
-	observed := false
+	four := os.Getenv("LH_PARTY_FOUR") == "1"
+	observed, disconnected, rejoined := false, "", false
 	for {
 		select {
 		case err := <-stopped:
 			t.Fatal(err)
 		case <-time.After(100 * time.Millisecond):
 		}
+		var drop *clientSession
+		var target []byte
+		if four && disconnected == "" {
+			target, _ = os.ReadFile(marker + ".drop")
+		}
 		s.mu.Lock()
 		for _, room := range s.rooms {
 			room.mu.Lock()
-			observed = observed || len(room.conns) >= 2
+			if four {
+				observed = observed || len(room.conns) == 4
+				if len(target) > 0 && room.conns[string(target)] != nil {
+					disconnected = string(target)
+					drop = room.conns[disconnected]
+				} else if disconnected != "" && room.conns[disconnected] != nil && len(room.conns) == 4 {
+					rejoined = true
+				}
+			} else {
+				observed = observed || len(room.conns) >= 2
+			}
 			room.mu.Unlock()
 		}
 		s.mu.Unlock()
+		if drop != nil {
+			drop.close()
+		}
 		if _, err := os.Stat(marker); os.IsNotExist(err) {
 			break
 		}
+	}
+	if four && !rejoined {
+		t.Fatal("no full squad after transport loss")
 	}
 	if !observed {
 		t.Fatal("no concurrent peers")
