@@ -10,20 +10,20 @@ import (
 )
 
 const (
-	GridW       = 15
-	GridH       = 13
-	TickRateHz  = 20
-	TickDt      = 1.0 / float64(TickRateHz)
-	BaseSpeed     = 4.2
-	MaxSpeed      = 6.4
-	BaseBubbles   = 2
-	MaxBubbles    = 6
-	BasePower     = 2
-	MaxPower      = 6
-	MaxNeedles    = 3
-	TrappedTTL    = 4.0
-	FlameTTL      = 0.45
-	InputBufferS  = 0.15
+	GridW          = 15
+	GridH          = 13
+	TickRateHz     = 20
+	TickDt         = 1.0 / float64(TickRateHz)
+	BaseSpeed      = 4.2
+	MaxSpeed       = 6.4
+	BaseBubbles    = 2
+	MaxBubbles     = 6
+	BasePower      = 2
+	MaxPower       = 6
+	MaxNeedles     = 3
+	TrappedTTL     = 4.0
+	FlameTTL       = 0.45
+	InputBufferS   = 0.15
 	CornerSlideTol = 0.44
 )
 
@@ -177,6 +177,7 @@ type minionState struct {
 
 // RoomEngine is a self-contained deterministic 20Hz authoritative match simulation.
 type RoomEngine struct {
+	practice          *protocol.PracticeRules
 	squad             bool
 	powers            [3]teamPower
 	mu                sync.Mutex
@@ -208,17 +209,17 @@ type RoomEngine struct {
 	Team1Score   int
 	Team2Score   int
 
-	grid       [GridH][GridW]tileKind
-	players    []*playerState
-	byUser     map[string]*playerState
-	bubbles    []*bubbleState
-	flames     []*flameState
-	pickups    []*pickupState
-	triggers   []*triggerState
-	buns       []*bunState
-	boss       bossState
-	minions    []*minionState
-	events     []protocol.BattleEvent
+	grid               [GridH][GridW]tileKind
+	players            []*playerState
+	byUser             map[string]*playerState
+	bubbles            []*bubbleState
+	flames             []*flameState
+	pickups            []*pickupState
+	triggers           []*triggerState
+	buns               []*bunState
+	boss               bossState
+	minions            []*minionState
+	events             []protocol.BattleEvent
 	nextID             int
 	rng                uint64
 	settled            bool
@@ -288,6 +289,14 @@ func NewRoomEngine(req protocol.CreateRoomReq) *RoomEngine {
 		byUser:            make(map[string]*playerState),
 		nextID:            1,
 		rng:               seedFromRoomID(req.RoomID),
+	}
+	if req.Practice != nil && ValidPractice(req) {
+		rules := *req.Practice
+		e.practice = &rules
+		e.rng = seedFromRoomID("tactic:" + rules.Code)
+		e.RemainingSec = float64(rules.Seconds)
+	} else if mode == "workshop_puzzle" && req.PuzzleID != "" {
+		e.rng = seedFromRoomID(fmt.Sprintf("puzzle:%s:%d", req.PuzzleID, req.PuzzleSpecRev))
 	}
 	e.initGrid(req.CustomCrates, req.CustomWalls)
 	e.initPlayers(req.Players)
@@ -428,7 +437,12 @@ func (e *RoomEngine) initGrid(customCrates, customWalls []protocol.GridCoord) {
 			}
 			fx := min(x, mx)
 			fy := min(y, my)
-			if (fx+fy)%3 == 0 || (fx*3+fy*5)%7 == 0 {
+			crate := (fx+fy)%3 == 0 || (fx*3+fy*5)%7 == 0
+			if e.practice != nil {
+				// Mirror every seed across the midline, retaining clear exits.
+				crate = (fx+fy+int(e.rng%3))%3 == 0 || (fx*3+fy*5+int(e.rng%7))%7 == 0
+			}
+			if crate {
 				e.grid[y][x] = tileCrate
 				e.grid[my][mx] = tileCrate
 			}
@@ -484,6 +498,9 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 			break
 		}
 		sp := spawnPoints[i]
+		if e.practice != nil {
+			sp = spawnPoints[2*i]
+		}
 		team := rp.TeamID
 		if e.Mode == "coop_expedition" || e.Mode == "workshop_puzzle" {
 			team = 1
@@ -564,9 +581,16 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 				hasT2 = true
 			}
 		}
-		if !hasT2 && len(e.players) < 4 {
+		opponents, persona := 1, ""
+		if e.practice != nil {
+			opponents, persona = e.humanCount, e.practice.Persona
+		}
+		for n := 0; !hasT2 && n < opponents && len(e.players) < 4; n++ {
 			idx := len(e.players)
 			sp := spawnPoints[idx]
+			if e.practice != nil {
+				sp = spawnPoints[2*n+1]
+			}
 			bot := &playerState{
 				UserID:       fmt.Sprintf("bot_%d", idx+1),
 				Nickname:     e.pickBotNickname(idx),
@@ -584,7 +608,7 @@ func (e *RoomEngine) initPlayers(reqs []protocol.CreateRoomPlayer) {
 				Power:        basePow,
 				Needles:      baseNeedles,
 			}
-			e.initBotPersona(bot, "")
+			e.initBotPersona(bot, persona)
 			e.players = append(e.players, bot)
 			e.byUser[bot.UserID] = bot
 		}
@@ -1651,6 +1675,7 @@ func (e *RoomEngine) SnapshotWithOptions(msgType string, includeStaticWalls bool
 			DyeID:             p.DyeID,
 			SwornPartnerID:    p.SwornPartnerID,
 			TeamID:            p.TeamID,
+			Persona:           p.BotPersona,
 			IsBot:             p.IsBot,
 			Connected:         p.Connected,
 			X:                 math.Round(p.X*100) / 100,
@@ -1760,7 +1785,12 @@ func (e *RoomEngine) SnapshotWithOptions(msgType string, includeStaticWalls bool
 	}
 	events := append([]protocol.BattleEvent(nil), e.events...)
 
+	var code string
+	if e.practice != nil {
+		code = e.practice.Code
+	}
 	return protocol.SnapshotEnvelope{
+		ChallengeCode:     code,
 		Type:              msgType,
 		Tick:              e.Tick,
 		RoomID:            e.RoomID,

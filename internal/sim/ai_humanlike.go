@@ -103,23 +103,23 @@ func (e *RoomEngine) botProfileLocked() botDifficultyProfile {
 
 type TacticalDigest struct {
 	guard           tacticalGuard // server-only, excluded from JSON
-	RoomID          string   `json:"room_id"`
-	Mode            string   `json:"mode"`
-	BotDifficulty   string   `json:"bot_difficulty"`
-	Chapter         string   `json:"chapter,omitempty"`
-	RemainingSec    float64  `json:"remaining_sec"`
-	Wave            int      `json:"wave"`
-	Team1Score      int      `json:"team1_score"`
-	Team2Score      int      `json:"team2_score"`
-	BossActive      bool     `json:"boss_active"`
-	BossHP          int      `json:"boss_hp,omitempty"`
-	BossMaxHP       int      `json:"boss_max_hp,omitempty"`
-	MinionsAlive    int      `json:"minions_alive"`
-	CratesLeft      int      `json:"crates_left"`
-	PickupsOnGround int      `json:"pickups_on_ground"`
-	HumanStyle      string   `json:"human_style"`
-	BotSummary      []string `json:"bot_summary"`
-	HasBots         bool     `json:"has_bots"`
+	RoomID          string        `json:"room_id"`
+	Mode            string        `json:"mode"`
+	BotDifficulty   string        `json:"bot_difficulty"`
+	Chapter         string        `json:"chapter,omitempty"`
+	RemainingSec    float64       `json:"remaining_sec"`
+	Wave            int           `json:"wave"`
+	Team1Score      int           `json:"team1_score"`
+	Team2Score      int           `json:"team2_score"`
+	BossActive      bool          `json:"boss_active"`
+	BossHP          int           `json:"boss_hp,omitempty"`
+	BossMaxHP       int           `json:"boss_max_hp,omitempty"`
+	MinionsAlive    int           `json:"minions_alive"`
+	CratesLeft      int           `json:"crates_left"`
+	PickupsOnGround int           `json:"pickups_on_ground"`
+	HumanStyle      string        `json:"human_style"`
+	BotSummary      []string      `json:"bot_summary"`
+	HasBots         bool          `json:"has_bots"`
 }
 
 var humanlikeBotNames = []string{
@@ -466,7 +466,7 @@ func (e *RoomEngine) canEscapeIfPlaceBubbleLocked(p *playerState, gx, gy int) bo
 }
 
 func (e *RoomEngine) emitBotEmoteLocked(p *playerState, emoteID string) {
-	if p.BotEmoteCD > 0 || emoteID == "" {
+	if (e.practice != nil && !e.practice.Banter) || p.BotEmoteCD > 0 || emoteID == "" {
 		return
 	}
 	p.LastEmote = emoteID
@@ -475,7 +475,7 @@ func (e *RoomEngine) emitBotEmoteLocked(p *playerState, emoteID string) {
 }
 
 func (e *RoomEngine) emitBotCalloutLocked(p *playerState, text string) {
-	if p == nil || text == "" || e.ElapsedSec < e.llmCalloutCD {
+	if (e.practice != nil && !e.practice.Banter) || p == nil || text == "" || e.ElapsedSec < e.llmCalloutCD {
 		return
 	}
 	runes := []rune(text)
@@ -502,6 +502,9 @@ func (e *RoomEngine) stepBotsLocked() {
 		}
 		if !p.BotOpenGreeted && e.ElapsedSec >= 1.4 && p.State == "alive" {
 			p.BotOpenGreeted = true
+			if e.practice != nil {
+				e.emitBotCalloutLocked(p, openingLine(p.BotPersona))
+			}
 			if e.randFloat() < 0.70 {
 				e.emitBotEmoteLocked(p, "spring_greet")
 			}
@@ -542,6 +545,9 @@ func (e *RoomEngine) stepBotsLocked() {
 			p.BotCooldown = prof.reactMin + e.randFloat()*prof.reactSpan
 		}
 
+		if e.practice != nil && e.squad {
+			e.coordinateBotsLocked(p, inDangerNow)
+		}
 		e.decideBotActionLocked(p, gx, gy, &field, prof)
 	}
 }

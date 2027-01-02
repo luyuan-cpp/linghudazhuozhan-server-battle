@@ -32,7 +32,18 @@ type CreateRoomPlayer struct {
 	TeamID         int    `json:"team_id"`
 }
 
+// Practice rules come only from a signed lobby request. The code identifies
+// immutable rules and seeds the board, independently of the private room ID.
+type PracticeRules struct {
+	Code    string `json:"code"`
+	Persona string `json:"persona"`
+	Seconds int    `json:"seconds"`
+	Advisor bool   `json:"advisor"`
+	Banter  bool   `json:"banter"`
+}
+
 type CreateRoomReq struct {
+	Practice          *PracticeRules     `json:"practice,omitempty"`
 	RoomID            string             `json:"room_id"`
 	Mode              string             `json:"mode"`
 	MapID             string             `json:"map_id"`
@@ -83,6 +94,7 @@ type ClientCommand struct {
 }
 
 type PlayerSnapshot struct {
+	Persona           string  `json:"persona,omitempty"`
 	UserID            string  `json:"user_id"`
 	Nickname          string  `json:"nickname"`
 	HeroID            string  `json:"hero_id"`
@@ -204,6 +216,7 @@ type BattleEvent struct {
 }
 
 type SnapshotEnvelope struct {
+	ChallengeCode     string            `json:"challenge_code,omitempty"`
 	Type              string            `json:"type"` // snapshot, match_over, pong
 	Tick              int               `json:"tick"`
 	RoomID            string            `json:"room_id"`

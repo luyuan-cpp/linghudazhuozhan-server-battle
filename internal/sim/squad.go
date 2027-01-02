@@ -37,7 +37,7 @@ type teamPower struct {
 }
 
 func (e *RoomEngine) isSquadLocked() bool {
-	if e.Mode != "classic_pvp" || len(e.players) != 4 || e.humanCount != 4 {
+	if e.Mode != "classic_pvp" || len(e.players) != 4 || (e.humanCount != 4 && e.practice == nil) {
 		return false
 	}
 	var counts [3]int

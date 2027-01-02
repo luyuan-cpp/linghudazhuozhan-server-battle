@@ -207,7 +207,7 @@ func (s *BattleServer) handleCreateRoom(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req protocol.CreateRoomReq
-	if err := json.Unmarshal(body, &req); err != nil || req.RoomID == "" || len(req.Players) == 0 || len(req.Players) > 4 {
+	if err := json.Unmarshal(body, &req); err != nil || req.RoomID == "" || len(req.Players) == 0 || len(req.Players) > 4 || !sim.ValidPractice(req) {
 		writeJSON(w, http.StatusBadRequest, protocol.CreateRoomResp{OK: false, Message: "invalid create room request"})
 		return
 	}
@@ -256,7 +256,7 @@ func (s *BattleServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "connection limit reached", http.StatusTooManyRequests)
 		return
 	}
-	defer s.limits.Release("open/"+ip)
+	defer s.limits.Release("open/" + ip)
 	token := r.URL.Query().Get("ticket")
 	claims, err := protocol.VerifyTicket(s.secret, token, time.Now())
 	if err != nil {
@@ -381,7 +381,7 @@ func (s *BattleServer) maybeDispatchSlowBrain(ctx context.Context, rs *roomSessi
 	s.mu.RLock()
 	d := s.director
 	s.mu.RUnlock()
-	if d == nil || !d.Enabled() {
+	if d == nil || !d.Enabled() || !rs.engine.AllowsAdvisor() {
 		return
 	}
 	now := time.Now()
